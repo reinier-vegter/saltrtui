@@ -49,10 +49,41 @@ func TestSalt3008ArrayJobs(t *testing.T) {
 	}
 }
 
+func TestJobsToleratesDuplicateMismatchedAndMalformedCacheEntries(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"duplicate JIDs", `[{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now"},{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now"}]`, 1},
+		{"mismatched inner JID", `{"20260925124000000000":{"JID":"20260925125000000000","Function":"state.highstate","Target":"*","StartTime":"now"}}`, 1},
+		{"narrow list shape", `[{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now","Minions":{"web-01":true},"Result":"not-used"}]`, 1},
+	}
+	for _, tc := range cases {
+		g := New("")
+		g.run = func(context.Context, string, ...string) ([]byte, error) { return []byte(tc.body), nil }
+		items, err := g.ListRecentJobs(context.Background())
+		if err != nil || len(items) != tc.want {
+			t.Fatalf("%s: %+v %v; want %d item(s)", tc.name, items, err, tc.want)
+		}
+		if items[0].JID != "20260925124000000000" {
+			t.Fatalf("%s: used non-authoritative identity %q", tc.name, items[0].JID)
+		}
+	}
+
+	// One malformed record must not hide a healthy neighbour.
+	g := New("")
+	g.run = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`[{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now"},{"JID":"20260925125000000000","Function":"","Target":"*","StartTime":"now"}]`), nil
+	}
+	items, err := g.ListRecentJobs(context.Background())
+	if err != nil || len(items) != 1 || items[0].JID != "20260925124000000000" {
+		t.Fatalf("partially valid list: %+v %v", items, err)
+	}
+}
+
 func TestJobsRejectInvalidOrExpiredCacheData(t *testing.T) {
-	for _, body := range []string{`null`, `[null]`, `[{"Function":"state.highstate","Target":"*","StartTime":"now"}]`,
-		`[{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now"},{"JID":"20260925124000000000","Function":"state.highstate","Target":"*","StartTime":"now"}]`,
-		`{"20260925124000000000":{"JID":"20260925125000000000","Function":"state.highstate","Target":"*","StartTime":"now"}}`,
+	for _, body := range []string{`null`, `[null]`, `[{"JID":"bad","Function":"state.highstate","Target":"*","StartTime":"now"}]`,
 		`{"bad":{"Function":"test.ping","Target":"*","StartTime":"now"}}`, `{"20260925124000000000":{"Target":"*"}}`, `{} {}`} {
 		g := New("")
 		g.run = func(context.Context, string, ...string) ([]byte, error) { return []byte(body), nil }

@@ -94,6 +94,13 @@ saltrtui -config-dir /etc/salt
 
 Press `?` in the application for keyboard help. Use `-no-alt-screen` if you need inline terminal output.
 
+Drag with the left mouse button inside a read-only panel to select only that
+panel's visible text. Release to request a system clipboard copy of exactly the
+displayed rows, including visible wrapping and ellipses; adjacent panels and
+screen chrome are excluded. The panel says `copy requested; paste to verify`
+because terminal clipboard support varies and OSC 52 does not acknowledge
+successful writes. Keyboard navigation and editing shortcuts are unchanged.
+
 Press `3` to open **Assignments**. On its first visit it sends the read-only
 Salt `state.show_top` job to the current accepted-key fleet; later use `r` to
 refresh. The expandable tree groups responding minions by environment and

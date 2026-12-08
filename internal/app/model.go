@@ -127,6 +127,7 @@ type Model struct {
 	updateCancel                                        func()
 	updateDestination                                   string
 	updateSudo                                          bool
+	selection                                           ui.TextSelection
 }
 
 func New(backend fleet.Gateway, configDir string, altScreen bool) Model {
@@ -572,7 +573,28 @@ func (m *Model) inspect() tea.Cmd {
 	}
 }
 
+// Update permanently invalidates selection state after any intermediate frame
+// transition, including an A -> B -> A sequence of asynchronous results.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := m.update(msg)
+	next, ok := updated.(Model)
+	if !ok {
+		return updated, cmd
+	}
+	if next.selection.HasState() {
+		next.selection.InvalidateOnChange(next.baseFrame())
+	}
+	return next, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if mouse, ok := msg.(tea.MouseMsg); ok {
+		return m.updateMouse(mouse)
+	}
+	switch msg.(type) {
+	case tea.KeyPressMsg, tea.PasteMsg, tea.WindowSizeMsg:
+		m.selection.Reset()
+	}
 	if updated, cmd, handled := m.assignmentsResult(msg); handled {
 		return updated, cmd
 	}
@@ -933,30 +955,9 @@ func (m Model) viewData() ui.ViewData {
 }
 
 func (m Model) View() tea.View {
-	var content string
-	if m.activeView == 9 {
-		content = ui.RenderAssignments(m.assignmentsViewData())
-	} else if m.activeView == 8 {
-		content = ui.RenderSelfUpdate(m.updateViewData())
-	} else if m.activeView == 7 {
-		content = ui.RenderHighstate(m.highstateViewData())
-	} else if m.activeView == 6 {
-		content = ui.RenderKeys(m.keysViewData())
-	} else if m.activeView == 4 {
-		content = ui.RenderEvents(m.eventsViewData())
-	} else if m.activeView == 3 {
-		content = ui.RenderTarget(m.targetViewData())
-	} else if m.activeView == 1 {
-		content = ui.RenderJobs(m.jobsViewData())
-	} else if m.activeView == 2 {
-		content = ui.RenderConsole(m.consoleViewData(m.consoleID))
-	} else {
-		content = ui.Render(m.viewData())
-	}
-	if m.graph.open {
-		content = ui.RenderGraphOverlay(content, m.graphViewData())
-	}
+	content := m.selection.Render(m.baseFrame())
 	view := tea.NewView(content)
 	view.AltScreen = m.altScreen
+	view.MouseMode = tea.MouseModeCellMotion
 	return view
 }

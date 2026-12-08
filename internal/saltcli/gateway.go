@@ -255,6 +255,18 @@ func (g *Gateway) ReadStateTop(ctx context.Context, ids []string) (assignments.T
 	return result, nil
 }
 
+// jobListInfo is the deliberately narrow shape needed for a list row. The
+// list runner may carry extra fields (Minions, Result, returner-specific
+// metadata) whose types vary between Salt versions and external job caches;
+// none of them may make an otherwise valid row unreadable.
+type jobListInfo struct {
+	Function   string          `json:"Function"`
+	Target     json.RawMessage `json:"Target"`
+	TargetType string          `json:"Target-type"`
+	StartTime  string          `json:"StartTime"`
+	Error      string          `json:"Error"`
+}
+
 type jobInfo struct {
 	JID        string          `json:"jid"`
 	Function   string          `json:"Function"`
@@ -266,21 +278,21 @@ type jobInfo struct {
 	Error      string          `json:"Error"`
 }
 
-func summary(jid string, info jobInfo) (jobs.Summary, error) {
-	if !jidPattern.MatchString(jid) || info.Function == "" || len(info.Target) == 0 || info.StartTime == "" || info.Error != "" {
+func summary(jid, function string, target json.RawMessage, targetType, startTime, errorText string) (jobs.Summary, error) {
+	if !jidPattern.MatchString(jid) || function == "" || len(target) == 0 || startTime == "" || errorText != "" {
 		return jobs.Summary{}, errors.New("invalid or expired job metadata")
 	}
-	var target any
-	if err := decode(info.Target, &target); err != nil || target == nil {
+	var value any
+	if err := decode(target, &value); err != nil || value == nil {
 		return jobs.Summary{}, errors.New("invalid job target")
 	}
 	var text string
-	switch value := target.(type) {
+	switch target := value.(type) {
 	case string:
-		text = value
+		text = target
 	case []any:
-		ids := make([]string, len(value))
-		for i, id := range value {
+		ids := make([]string, len(target))
+		for i, id := range target {
 			str, ok := id.(string)
 			if !ok {
 				return jobs.Summary{}, errors.New("invalid job target list")
@@ -291,7 +303,7 @@ func summary(jid string, info jobInfo) (jobs.Summary, error) {
 	default:
 		return jobs.Summary{}, errors.New("invalid job target type")
 	}
-	return jobs.Summary{JID: jid, Function: info.Function, Target: text, TargetType: info.TargetType, StartTime: info.StartTime}, nil
+	return jobs.Summary{JID: jid, Function: function, Target: text, TargetType: targetType, StartTime: startTime}, nil
 }
 
 func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
@@ -305,18 +317,38 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 	}
 	result := make([]jobs.Summary, 0)
 	seen := make(map[string]bool)
-	appendJob := func(jid string, value json.RawMessage) error {
-		var info jobInfo
-		if err := decode(value, &info); err != nil || info.JID != "" && info.JID != jid || seen[jid] {
-			return errors.New("invalid, duplicate, or mismatched cache entry")
+	skipped := 0
+	var firstErr error
+	skip := func(err error) {
+		skipped++
+		if firstErr == nil {
+			firstErr = err
 		}
-		item, err := summary(jid, info)
+	}
+	// The outer identity is authoritative: a map key or the array's JID.
+	// A redundant inner jid field, a duplicate cache record, or a malformed
+	// per-entry payload must not hide every healthy row.
+	appendJob := func(jid string, value json.RawMessage) {
+		if !jidPattern.MatchString(jid) {
+			skip(errors.New("invalid JID in cache entry"))
+			return
+		}
+		if seen[jid] {
+			skip(nil)
+			return
+		}
+		var info jobListInfo
+		if err := decode(value, &info); err != nil {
+			skip(err)
+			return
+		}
+		item, err := summary(jid, info.Function, info.Target, info.TargetType, info.StartTime, info.Error)
 		if err != nil {
-			return err
+			skip(err)
+			return
 		}
 		seen[jid] = true
 		result = append(result, item)
-		return nil
 	}
 	switch document[0] {
 	case '{':
@@ -328,9 +360,7 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 			return nil, errors.New("recent jobs: cache exceeded bounded listing")
 		}
 		for jid, value := range raw {
-			if err := appendJob(jid, value); err != nil {
-				return nil, fmt.Errorf("recent jobs: %w", err)
-			}
+			appendJob(jid, value)
 		}
 	case '[':
 		var raw []json.RawMessage
@@ -344,15 +374,20 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 			var id struct {
 				JID string `json:"JID"`
 			}
-			if err := decode(value, &id); err != nil || !jidPattern.MatchString(id.JID) {
-				return nil, errors.New("recent jobs: invalid JID in cache entry")
+			if err := decode(value, &id); err != nil {
+				skip(err)
+				continue
 			}
-			if err := appendJob(id.JID, value); err != nil {
-				return nil, fmt.Errorf("recent jobs: %w", err)
-			}
+			appendJob(id.JID, value)
 		}
 	default:
 		return nil, errors.New("recent jobs: invalid cache response")
+	}
+	if len(result) == 0 && skipped > 0 {
+		if firstErr != nil {
+			return nil, fmt.Errorf("recent jobs: %w", firstErr)
+		}
+		return nil, errors.New("recent jobs: no valid cache entries")
 	}
 	jobs.Sort(result)
 	return result, nil
@@ -370,7 +405,7 @@ func (g *Gateway) ReadJob(ctx context.Context, jid string) (jobs.Detail, error) 
 	if err := decode(data, &info); err != nil || info.JID != jid {
 		return jobs.Detail{}, errors.New("job detail: invalid or mismatched job ID")
 	}
-	item, err := summary(jid, info)
+	item, err := summary(jid, info.Function, info.Target, info.TargetType, info.StartTime, info.Error)
 	if err != nil {
 		return jobs.Detail{}, fmt.Errorf("job detail: %w", err)
 	}
