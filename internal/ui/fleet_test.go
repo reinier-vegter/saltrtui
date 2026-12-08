@@ -127,9 +127,29 @@ func TestAdditionalGrainsAreSortedNestedAndScrollIntoView(t *testing.T) {
 	if !found {
 		t.Fatal("nested grain not reachable with footer pinned")
 	}
-	data.Grains["large"] = strings.Repeat("x", maxGrainValueBytes+100)
-	if content := strings.Join(grainLines(data.Grains, ""), "\n"); !strings.Contains(content, "(truncated)") || strings.Contains(content, strings.Repeat("x", maxGrainValueBytes+1)) {
-		t.Fatal("long grain value was not bounded")
+	data.Grains["large"] = strings.Repeat("x", 6000)
+	data.Grains["zz-tail"] = "GRAIN-TAIL-SENTINEL"
+	content = strings.Join(grainLines(data.Grains, ""), "\n")
+	if strings.Contains(content, "(truncated)") || strings.Count(content, "x") != 6000 || !strings.Contains(content, "GRAIN-TAIL-SENTINEL") {
+		t.Fatal("long grain value was shortened")
+	}
+	for _, size := range [][2]int{{120, 25}, {100, 12}, {60, 8}, {36, 8}} {
+		data.Width, data.Height, data.Focus = size[0], size[1], 2
+		found := false
+		for offset := 0; offset <= ScrollLimit(data, 2); offset++ {
+			data.DetailOffset = offset
+			if strings.Contains(ansi.Strip(Render(data)), "GRAIN-TAIL-SENTINEL") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%dx%d: complete grain value unreachable", size[0], size[1])
+		}
+		data.DetailOffset = ScrollLimit(data, 2)
+		if view := ansi.Strip(Render(data)); !strings.Contains(view, "Grains: checked") {
+			t.Fatalf("%dx%d: final grains source line unreachable", size[0], size[1])
+		}
 	}
 }
 

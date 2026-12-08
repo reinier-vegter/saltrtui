@@ -302,3 +302,18 @@ func TestConsoleCtrlCRoutingBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestConsoleRetainsCompleteOutput(t *testing.T) {
+	m, state, _ := consoleDraftModel(t)
+	defer m.Close()
+	state.busy = true
+	stdout := strings.Repeat("out ", 10000) + "CONSOLE-STDOUT-TAIL"
+	stderr := strings.Repeat("err ", 10000) + "CONSOLE-STDERR-TAIL"
+	m = update(m, consoleCommandLoaded{context: m.context, id: m.consoleID, request: state.request, line: "noisy", result: console.Result{Stdout: stdout, Stderr: stderr}})
+	if state.busy || len(state.entries) != 1 {
+		t.Fatal("console result not retained")
+	}
+	if state.entries[0].result.Stdout != stdout || state.entries[0].result.Stderr != stderr {
+		t.Fatal("console output was shortened before retention")
+	}
+}

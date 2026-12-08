@@ -29,12 +29,7 @@ type ConsoleViewData struct {
 	Entries               []ConsoleEntry
 }
 
-const maxConsoleField = 16 << 10
-
 func consoleOutput(raw string, width int) []string {
-	if len(raw) > maxConsoleField {
-		raw = strings.ToValidUTF8(raw[:maxConsoleField], "") + "\n… (display truncated)"
-	}
 	return styledLines(strings.Split(strings.TrimSuffix(raw, "\n"), "\n"), width)
 }
 

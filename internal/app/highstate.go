@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -246,13 +245,6 @@ func (m Model) highstateResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 	return m, nil, true
 }
 
-func boundedStateField(text string, size int) string {
-	if len(text) <= size {
-		return text
-	}
-	return strings.ToValidUTF8(text[:size], "") + "… (display truncated)"
-}
-
 func stateViewReport(report highstate.Report) ui.HighstateReport {
 	v := ui.HighstateReport{Proposed: report.Proposed, Changed: report.Changed, Unchanged: report.Unchanged, Failed: report.Failed}
 	for _, step := range report.Steps {
@@ -269,8 +261,8 @@ func stateViewReport(report highstate.Report) ui.HighstateReport {
 		if err := json.Indent(&pretty, step.Changes, "", "  "); err != nil {
 			pretty.Write(step.Changes)
 		}
-		v.Steps = append(v.Steps, ui.HighstateStep{ID: boundedStateField(step.ID, 256), Status: status,
-			Comment: boundedStateField(step.Comment, 2048), Changes: boundedStateField(pretty.String(), 2048)})
+		v.Steps = append(v.Steps, ui.HighstateStep{ID: step.ID, Status: status,
+			Comment: step.Comment, Changes: pretty.String()})
 	}
 	return v
 }

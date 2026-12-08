@@ -115,11 +115,7 @@ func jobDetailLines(v JobsViewData, width int) []string {
 			if err := json.Indent(&pretty, ret.Value, "", "  "); err != nil {
 				pretty.Write(ret.Value)
 			}
-			value := pretty.String()
-			if len(value) > maxGrainValueBytes {
-				value = strings.ToValidUTF8(value[:maxGrainValueBytes], "") + "… (truncated)"
-			}
-			for part := range strings.SplitSeq(value, "\n") {
+			for part := range strings.SplitSeq(pretty.String(), "\n") {
 				lines = append(lines, "  "+part)
 			}
 		}

@@ -45,6 +45,39 @@ func TestHighstateViewFitsAndKeepsReviewVisible(t *testing.T) {
 	}
 }
 
+func TestHighstateLongResultsRemainReachable(t *testing.T) {
+	v := HighstateViewData{Context: "/etc/salt", ID: "web-01", Presence: "connected",
+		Preview: Source{At: time.Now()}, CanApply: true,
+		PreviewReport: HighstateReport{Proposed: 1, Steps: []HighstateStep{{
+			ID: "pkg_|-baseline", Status: "proposed",
+			Comment: strings.Repeat("c", 3000) + " COMMENT-TAIL",
+			Changes: `{"diff":"` + strings.Repeat("d", 3000) + `","tail":"CHANGES-TAIL"}`,
+		}}}}
+	for _, size := range [][2]int{{120, 25}, {80, 12}, {36, 10}} {
+		v.Width, v.Height = size[0], size[1]
+		foundComment, foundChanges := false, false
+		for offset := 0; offset <= HighstateScrollLimit(v); offset++ {
+			v.Offset = offset
+			view := ansi.Strip(RenderHighstate(v))
+			foundComment = foundComment || strings.Contains(view, "COMMENT-TAIL")
+			foundChanges = foundChanges || strings.Contains(view, "CHANGES-TAIL")
+		}
+		if !foundComment || !foundChanges {
+			t.Fatalf("%dx%d: complete highstate review unreachable: comment=%t changes=%t", size[0], size[1], foundComment, foundChanges)
+		}
+		v.Offset = HighstateScrollLimit(v)
+		view := ansi.Strip(RenderHighstate(v))
+		lines := highstateLines(v, v.Width-4)
+		last := ansi.Strip(lines[len(lines)-1])
+		if len(last) > 12 {
+			last = last[len(last)-12:]
+		}
+		if !strings.Contains(view, last) {
+			t.Fatalf("%dx%d: final review line unreachable (%q): %s", size[0], size[1], last, view)
+		}
+	}
+}
+
 func TestHighstateConfirmationAlwaysShowsFactsOrBlocksApply(t *testing.T) {
 	for _, id := range []string{"web-01", strings.Repeat("long-minion-", 20)} {
 		for _, width := range []int{120, 80, 36, 20, 5} {

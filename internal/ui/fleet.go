@@ -335,8 +335,6 @@ var systemGrains = []string{
 	"cpuarch", "num_cpus", "mem_total", "fqdn", "host", "ipv4", "ipv6",
 }
 
-const maxGrainValueBytes = 2048
-
 func grainValue(value any) string {
 	if value == nil {
 		return "null"
@@ -360,9 +358,6 @@ func grainLines(grains map[string]any, query string) []string {
 	seen := make(map[string]bool, len(systemGrains))
 	appendGrain := func(key string) {
 		value := grainValue(grains[key])
-		if len(value) > maxGrainValueBytes {
-			value = strings.ToValidUTF8(value[:maxGrainValueBytes], "") + "… (truncated)"
-		}
 		parts := strings.Split(value, "\n")
 		lines = append(lines, key+": "+parts[0])
 		for _, part := range parts[1:] {

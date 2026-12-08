@@ -75,3 +75,32 @@ func TestConsoleClearDraftHintsAndFit(t *testing.T) {
 		}
 	}
 }
+
+func TestConsoleCompleteOutputIsScrollable(t *testing.T) {
+	stdout := strings.Repeat("out ", 8000) + "STDOUT-TAIL"
+	stderr := strings.Repeat("err ", 8000) + "STDERR-TAIL"
+	v := ConsoleViewData{ID: "web-01", Account: "root", Cwd: "/srv",
+		Entries: []ConsoleEntry{{Command: "noisy", Stdout: stdout, Stderr: stderr}}}
+	for _, size := range [][2]int{{120, 25}, {80, 12}, {36, 10}} {
+		v.Width, v.Height = size[0], size[1]
+		limit := ConsoleScrollLimit(v)
+		foundStdout, foundStderr := false, false
+		for offset := 0; offset <= limit; offset++ {
+			v.Offset = offset
+			view := ansi.Strip(RenderConsole(v))
+			foundStdout = foundStdout || strings.Contains(view, "STDOUT-TAIL")
+			foundStderr = foundStderr || strings.Contains(view, "STDERR-TAIL")
+		}
+		if !foundStdout || !foundStderr {
+			t.Fatalf("%dx%d: complete console output unreachable: stdout=%t stderr=%t", size[0], size[1], foundStdout, foundStderr)
+		}
+		v.Offset = limit
+		view := RenderConsole(v)
+		if plain := ansi.Strip(view); !strings.Contains(plain, "exit 0") || strings.Contains(plain, "(display truncated)") {
+			t.Fatalf("%dx%d: console bottom lost exit status or kept a truncation marker", size[0], size[1])
+		}
+		if len(strings.Split(view, "\n")) != v.Height {
+			t.Fatalf("%dx%d: wrong height", size[0], size[1])
+		}
+	}
+}

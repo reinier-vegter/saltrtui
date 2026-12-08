@@ -222,14 +222,16 @@ func TestHighstateViewportClampsWhenActionsLayoutFallsBack(t *testing.T) {
 	}
 }
 
-func TestHighstateReviewBoundsSensitiveFields(t *testing.T) {
+func TestHighstateReviewPreservesCompleteSensitiveFields(t *testing.T) {
 	result := true
 	secret := strings.Repeat("s", 3000)
-	report := highstate.Report{Steps: []highstate.Step{{ID: strings.Repeat("i", 300), Result: &result,
-		Comment: secret, Changes: json.RawMessage(`{"diff":"` + secret + `"}`)}}}
+	report := highstate.Report{Steps: []highstate.Step{{ID: "state-|" + strings.Repeat("i", 300), Result: &result,
+		Comment: secret + " COMMENT-TAIL", Changes: json.RawMessage(`{"diff":"` + secret + `","tail":"CHANGES-TAIL"}`)}}}
 	v := stateViewReport(report)
-	if len(v.Steps) != 1 || len(v.Steps[0].ID) > 300 || strings.Contains(v.Steps[0].Comment, secret) || strings.Contains(v.Steps[0].Changes, secret) ||
-		!strings.Contains(v.Steps[0].Comment, "(display truncated)") || !strings.Contains(v.Steps[0].Changes, "(display truncated)") {
-		t.Fatalf("unbounded highstate review fields: %+v", v.Steps)
+	if len(v.Steps) != 1 || v.Steps[0].ID != report.Steps[0].ID || v.Steps[0].Comment != report.Steps[0].Comment {
+		t.Fatalf("highstate review shortened retained fields: %+v", v.Steps)
+	}
+	if !strings.Contains(v.Steps[0].Changes, secret) || !strings.Contains(v.Steps[0].Changes, "CHANGES-TAIL") {
+		t.Fatalf("highstate changes were shortened: %+v", v.Steps)
 	}
 }

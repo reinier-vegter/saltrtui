@@ -20,15 +20,6 @@ type consoleEntry struct {
 	at      time.Time
 }
 
-const storedConsoleOutput = 12 << 10
-
-func boundedConsoleOutput(text string) string {
-	if len(text) <= storedConsoleOutput {
-		return text
-	}
-	return strings.ToValidUTF8(text[:storedConsoleOutput], "") + "\n… (output truncated in console)"
-}
-
 type consoleState struct {
 	input, reverse               textinput.Model
 	identity                     console.Identity
@@ -148,8 +139,6 @@ func (m Model) consoleResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		state := m.consoles[m.consoleKey(result.id)]
 		if m.context == result.context && state != nil && state.request == result.request && state.busy {
 			state.busy = false
-			result.result.Stdout = boundedConsoleOutput(result.result.Stdout)
-			result.result.Stderr = boundedConsoleOutput(result.result.Stderr)
 			if result.change && result.err == nil {
 				state.identity.Cwd = result.cwd
 			}
