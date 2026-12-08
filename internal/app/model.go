@@ -225,12 +225,19 @@ func (m *Model) moveJob(delta int) {
 		m.jobDetailOffset = 0
 	}
 	m.selectedJob = items[index].JID
-	rows := ui.ListRows(m.height)
-	if index < m.jobOffset {
-		m.jobOffset = index
-	} else if index >= m.jobOffset+rows {
-		m.jobOffset = index - rows + 1
+	m.clampJobOffset()
+}
+
+// clampJobOffset keeps the selected job's composed line — including date
+// headers — inside the rendered list window.
+func (m *Model) clampJobOffset() {
+	capacity, present := ui.JobsListCapacity(m.width, m.height, m.jobFocus, m.help)
+	if !present {
+		return
 	}
+	rows := jobs.ComposeRows(m.visibleJobs())
+	offset, _ := jobs.WindowOffset(rows, m.selectedJob, m.jobOffset, capacity)
+	m.jobOffset = offset
 }
 
 func (m *Model) loadJobs() tea.Cmd {
@@ -248,12 +255,13 @@ func (m *Model) loadJobs() tea.Cmd {
 	}
 }
 
-func (m *Model) loadJob() tea.Cmd {
-	jid := m.selectedJob
+// readJobDetail launches one bounded cache read for a JID without touching
+// focus. At most one read per JID is in flight; the result is accepted only
+// for the current context and the entry's latest request.
+func (m *Model) readJobDetail(jid string) tea.Cmd {
 	if jid == "" || m.jobBackend == nil {
 		return nil
 	}
-	m.jobFocus = 1
 	entry := m.jobDetails[jid]
 	if entry.observation.Busy {
 		return nil
@@ -270,20 +278,78 @@ func (m *Model) loadJob() tea.Cmd {
 	}
 }
 
+func (m *Model) loadJob() tea.Cmd {
+	m.jobFocus = 1
+	return m.readJobDetail(m.selectedJob)
+}
+
+// reconcileJobReads schedules outcome reads for exactly the job rows
+// rendered in the current list viewport: after filtering, header insertion,
+// scrolling, focus, and sizing. Headers, hidden rows, cached or errored
+// details, and rows already in flight never trigger reads, and nothing is
+// scheduled while no list panel is rendered.
+func (m *Model) reconcileJobReads() tea.Cmd {
+	if m.activeView != 1 || m.help || m.jobBackend == nil {
+		return nil
+	}
+	capacity, present := ui.JobsListCapacity(m.width, m.height, m.jobFocus, m.help)
+	if !present {
+		return nil
+	}
+	rows := jobs.ComposeRows(m.visibleJobs())
+	offset, _ := jobs.WindowOffset(rows, m.selectedJob, m.jobOffset, capacity)
+	m.jobOffset = offset
+	var cmds []tea.Cmd
+	for _, row := range rows[offset:min(offset+capacity, len(rows))] {
+		if row.Header {
+			continue
+		}
+		entry, ok := m.jobDetails[row.Job.JID]
+		if ok && (entry.observation.Busy || !entry.observation.At.IsZero() || entry.observation.Err != nil) {
+			continue
+		}
+		if cmd := m.readJobDetail(row.Job.JID); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
 func (m Model) jobsViewData() ui.JobsViewData {
 	entry := m.jobDetails[m.selectedJob]
 	items := m.visibleJobs()
-	rows := make([]ui.JobSummary, 0, len(items))
+	start := ""
+	badges := make(map[string]ui.JobBadge, len(items))
 	for _, job := range items {
-		rows = append(rows, ui.JobSummary{JID: job.JID, Function: job.Function, Target: job.Target, TargetType: job.TargetType, StartTime: job.StartTime})
+		badges[job.JID] = m.jobBadge(job.JID)
+		if job.JID == m.selectedJob {
+			start = job.StartTime
+		}
 	}
-	job := entry.observation.Value
-	returns := make(map[string]ui.JobReturn, len(job.Returns))
-	for id, value := range job.Returns {
-		returns[id] = ui.JobReturn{Value: value.Value, Retcode: value.Retcode, Success: value.Success}
+	return ui.JobsViewData{Context: m.context, Width: m.width, Height: m.height, Focus: m.jobFocus, Offset: m.jobOffset, DetailOffset: m.jobDetailOffset, HelpOffset: m.jobHelpOffset, Help: m.help, Searching: m.jobSearch.Focused(), Query: m.jobSearch.Value(), Search: m.jobSearch.View(), Selected: m.selectedJob, SelectedStartTime: start, Badges: badges, Items: items, List: ui.Source{At: m.jobList.At, Err: m.jobList.Err, Busy: m.jobList.Busy}, Detail: ui.Source{At: entry.observation.At, Err: entry.observation.Err, Busy: entry.observation.Busy}, Job: entry.observation.Value}
+}
+
+// jobBadge derives a row badge from the shared detail cache. A cached
+// outcome survives later refreshes or errors; PENDING means only that the
+// local outcome read is in flight.
+func (m Model) jobBadge(jid string) ui.JobBadge {
+	entry, ok := m.jobDetails[jid]
+	if !ok {
+		return ui.JobUnknown
 	}
-	detail := ui.JobDetail{JobSummary: ui.JobSummary{JID: job.JID, Function: job.Function, Target: job.Target, TargetType: job.TargetType, StartTime: job.StartTime}, Minions: job.Minions, Returns: returns}
-	return ui.JobsViewData{Context: m.context, Width: m.width, Height: m.height, Focus: m.jobFocus, Offset: m.jobOffset, DetailOffset: m.jobDetailOffset, HelpOffset: m.jobHelpOffset, Help: m.help, Searching: m.jobSearch.Focused(), Query: m.jobSearch.Value(), Search: m.jobSearch.View(), Selected: m.selectedJob, Items: rows, List: ui.Source{At: m.jobList.At, Err: m.jobList.Err, Busy: m.jobList.Busy}, Detail: ui.Source{At: entry.observation.At, Err: entry.observation.Err, Busy: entry.observation.Busy}, Job: detail}
+	if !entry.observation.At.IsZero() {
+		switch entry.observation.Value.Outcome() {
+		case jobs.OutcomeOK:
+			return ui.JobOK
+		case jobs.OutcomeFail:
+			return ui.JobFail
+		}
+		return ui.JobUnknown
+	}
+	if entry.observation.Busy {
+		return ui.JobPending
+	}
+	return ui.JobUnknown
 }
 
 func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -293,7 +359,7 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.jobSearch, cmd = m.jobSearch.Update(msg)
 			m.alignJobSelection()
-			return m, cmd
+			return m, tea.Batch(cmd, m.reconcileJobReads())
 		}
 	case tea.KeyPressMsg:
 		key := msg.String()
@@ -303,10 +369,10 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.help {
 			if key == "esc" || key == "?" || key == "q" {
 				m.help = false
-			} else {
-				delta := scrollDelta(key, ui.PageRows(m.height, 1, false))
-				m.jobHelpOffset = max(0, min(m.jobHelpOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 2)))
+				return m, m.reconcileJobReads()
 			}
+			delta := scrollDelta(key, ui.PageRows(m.height, 1, false))
+			m.jobHelpOffset = max(0, min(m.jobHelpOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 2)))
 			return m, nil
 		}
 		if m.jobSearch.Focused() {
@@ -317,7 +383,7 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.jobSearch, cmd = m.jobSearch.Update(msg)
 			m.alignJobSelection()
-			return m, cmd
+			return m, tea.Batch(cmd, m.reconcileJobReads())
 		}
 		if cmd, handled := m.switchWorkspace(key); handled {
 			return m, cmd
@@ -335,8 +401,10 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "tab", "shift+tab":
 			m.jobFocus = 1 - m.jobFocus
+			return m, m.reconcileJobReads()
 		case "esc":
 			m.jobFocus = 0
+			return m, m.reconcileJobReads()
 		case "r":
 			if m.jobFocus == 0 {
 				return m, m.loadJobs()
@@ -348,9 +416,9 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delta := scrollDelta(key, ui.PageRows(m.height, 1, false))
 			if m.jobFocus == 0 {
 				m.moveJob(delta)
-			} else {
-				m.jobDetailOffset = max(0, min(m.jobDetailOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 1)))
+				return m, m.reconcileJobReads()
 			}
+			m.jobDetailOffset = max(0, min(m.jobDetailOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 1)))
 		}
 	}
 	return m, nil
@@ -422,7 +490,7 @@ func (m *Model) switchWorkspace(key string) (tea.Cmd, bool) {
 		if m.jobList.At.IsZero() && m.jobList.Err == nil {
 			return m.loadJobs(), true
 		}
-		return nil, true
+		return m.reconcileJobReads(), true
 	case "a":
 		return m.openAssignments(), true
 	case "e":
@@ -541,7 +609,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.jobList.Value, m.jobList.At = items, msg.at
 			m.alignJobSelection()
 		}
-		return m, nil
+		return m, m.reconcileJobReads()
 	case jobLoaded:
 		entry, ok := m.jobDetails[msg.jid]
 		if msg.context != m.context || !ok || msg.request != entry.request {
@@ -628,6 +696,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.assignments.detailOffset = min(m.assignments.detailOffset, ui.AssignmentsScrollLimit(m.assignmentsViewData(), 1))
 			m.assignments.filter.SetWidth(max(1, min(32, ui.TargetWidth(m.width)-4)))
 		}
+		return m, m.reconcileJobReads()
 	case tea.PasteMsg:
 		if m.activeView == 7 || m.activeView == 8 {
 			return m, nil
