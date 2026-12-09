@@ -20,8 +20,9 @@ type (
 	JobDetail  = jobs.Detail
 )
 
-// JobBadge labels a job row's derived outcome. PENDING means only that the
-// local outcome read is in flight; it is never Salt queued/running status.
+// JobBadge labels a job row's derived outcome. PENDING means only that a
+// local automatic or explicit detail read is queued or in flight; it is never
+// Salt queued/running status. UNREAD means no evidence and no read attempt.
 type JobBadge int
 
 const (
@@ -29,6 +30,7 @@ const (
 	JobOK
 	JobFail
 	JobPending
+	JobUnread
 )
 
 type JobsViewData struct {
@@ -49,7 +51,7 @@ var (
 )
 
 // badgeText renders a compact badge padded to a common width so the
-// function column stays aligned. All four remain distinguishable after ANSI
+// function column stays aligned. All five remain distinguishable after ANSI
 // stripping by their text alone.
 func badgeText(b JobBadge) string {
 	var text string
@@ -60,10 +62,12 @@ func badgeText(b JobBadge) string {
 		text = failure.Render("✗ FAIL")
 	case JobPending:
 		text = noticeStyle.Render("PENDING")
+	case JobUnread:
+		text = muted.Render("NOT LOADED")
 	default:
 		text = muted.Render("UNKNOWN")
 	}
-	return text + strings.Repeat(" ", max(0, 7-ansi.StringWidth(text)))
+	return text + strings.Repeat(" ", max(0, 10-ansi.StringWidth(text)))
 }
 
 func jobListLines(v JobsViewData, width, capacity int) ([]string, int, string) {
@@ -175,10 +179,15 @@ func jobsHelpLines(width int) []string {
 		"f Fleet  j Jobs  a Assignments  e Events  k Keys",
 		"tab switch panels  / search JID/function/target  enter inspect job",
 		"r refresh focused panel  pgup/pgdown page",
-		"Rows show the start clock and cached outcome: ✓ OK, ✗ FAIL, PENDING, UNKNOWN.",
-		"✓ OK needs every expected minion's return with no explicit failure;",
-		"✗ FAIL marks any return with success=false or a nonzero retcode.",
-		"PENDING means the local outcome read is in flight, not Salt progress.",
+		"Rows show the start clock and outcome: ✓ OK, ✗ FAIL, PENDING, UNKNOWN.",
+		"Up to 50 recent jobs load cached outcomes automatically, two at a time.",
+		"PENDING means queued or reading cached returns locally, not Salt progress.",
+		"NOT LOADED means no outcome read has started for that row.",
+		"Enter inspects the selected job and prioritizes its complete cached returns.",
+		"r refreshes the list or rereads the selected detail in full.",
+		"✓ OK needs every expected minion's positive return; any explicit failure is ✗ FAIL.",
+		"Live events can prove an outcome, but gaps make positive-only evidence UNKNOWN.",
+		"Salt cache-inspection runner jobs are hidden from this list.",
 		"Rows with unreadable times are grouped under Date unknown.",
 		"Missing returns do not imply failure or completion.",
 	}, width)

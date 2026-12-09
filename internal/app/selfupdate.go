@@ -43,10 +43,10 @@ type updateInstalledMsg struct {
 // A missing store, network failure, or malformed response is never a
 // startup failure: it simply yields no message.
 func (m Model) updateCheckCmd() tea.Cmd {
-	if m.updateStore == nil {
+	if m.cacheStore == nil {
 		return nil
 	}
-	version, store := m.version, m.updateStore
+	version, store := m.version, m.cacheStore
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

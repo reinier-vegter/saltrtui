@@ -3,6 +3,7 @@ package saltcli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestJobsCommandsAndCachedReturn(t *testing.T) {
 	if err := json.Unmarshal(detail.Returns["web-01"].Value, &value); err != nil || value["nested"] == nil {
 		t.Fatalf("nested return lost: %s %v", detail.Returns["web-01"].Value, err)
 	}
-	want := [][]string{{"salt-run", "-c", "/etc/salt", "jobs.list_jobs_filter", "50", "--out=json", "--no-color"}, {"salt-run", "-c", "/etc/salt", "jobs.list_job", "20260925124000000000", "--out=json", "--no-color"}}
+	want := [][]string{{"salt-run", "-c", "/etc/salt", "jobs.list_jobs_filter", "500", "--out=json", "--no-color"}, {"salt-run", "-c", "/etc/salt", "jobs.list_job", "20260925124000000000", "--out=json", "--no-color"}}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("got argv %v; want %v", calls, want)
 	}
@@ -113,5 +114,124 @@ func TestJobsRejectInvalidOrExpiredCacheData(t *testing.T) {
 	}
 	if _, err := g.ReadJob(context.Background(), strings.Repeat("1", 100)); err == nil {
 		t.Fatal("unbounded jid accepted")
+	}
+}
+
+func jobRecord(index int, function string) map[string]any {
+	return map[string]any{
+		"JID":         fmt.Sprintf("202609010000%08d", index),
+		"Function":    function,
+		"Target":      "web-*",
+		"Target-type": "glob",
+		"StartTime":   "2026, Sep 01 00:00:00",
+	}
+}
+
+func TestJobListFiltersInspectionRunnersExactly(t *testing.T) {
+	functions := []string{
+		"runner.jobs.list_job", "runner.jobs.list_jobs_filter", "runner.jobs.list_jobs",
+		"runner.jobs.lookup_jid", "runner.jobs.print_job", "runner.jobs.exit_success",
+		"runner.jobs.last_run",
+		"runner.jobs.list_job_custom", "runner.state.orchestrate", "state.highstate", "runner.jobs.list_jobs_filter ",
+	}
+	records := make([]map[string]any, len(functions))
+	for i, function := range functions {
+		records[i] = jobRecord(len(functions)-i, function)
+	}
+	body, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	g := New("")
+	g.run = func(context.Context, string, ...string) ([]byte, error) {
+		calls++
+		return body, nil
+	}
+	items, err := g.ListRecentJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFunctions := []string{"runner.jobs.list_job_custom", "runner.state.orchestrate", "state.highstate", "runner.jobs.list_jobs_filter "}
+	if len(items) != len(wantFunctions) {
+		t.Fatalf("visible items = %+v; want %d", items, len(wantFunctions))
+	}
+	for i, function := range wantFunctions {
+		if items[i].Function != function {
+			t.Fatalf("item %d function = %q; want %q", i, items[i].Function, function)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("list calls = %d; want 1", calls)
+	}
+
+	// An all-inspection response is a successful empty list, not malformed.
+	onlyInspection, err := json.Marshal([]map[string]any{jobRecord(2, "runner.jobs.list_job"), jobRecord(1, "runner.jobs.lookup_jid")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.run = func(context.Context, string, ...string) ([]byte, error) { return onlyInspection, nil }
+	items, err = g.ListRecentJobs(context.Background())
+	if err != nil || items == nil || len(items) != 0 {
+		t.Fatalf("all-filtered list = %v, %v; want successful empty", items, err)
+	}
+}
+
+func TestJobListRawAndVisibleBounds(t *testing.T) {
+	makeBody := func(count int, object bool) []byte {
+		if object {
+			records := make(map[string]any, count)
+			for i := range count {
+				record := jobRecord(count-i, "test.ping")
+				records[record["JID"].(string)] = record
+			}
+			body, err := json.Marshal(records)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return body
+		}
+		records := make([]map[string]any, count)
+		for i := range count {
+			records[i] = jobRecord(count-i, "test.ping")
+		}
+		body, err := json.Marshal(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	for _, object := range []bool{false, true} {
+		for _, count := range []int{50, 500, 501} {
+			body := makeBody(count, object)
+			g := New("")
+			calls := 0
+			g.run = func(context.Context, string, ...string) ([]byte, error) {
+				calls++
+				return body, nil
+			}
+			items, err := g.ListRecentJobs(context.Background())
+			switch {
+			case count == 501:
+				if err == nil || !strings.Contains(err.Error(), "bounded") {
+					t.Fatalf("object=%t count=%d: err = %v; want bounded error", object, count, err)
+				}
+			case count == 500:
+				if err != nil || len(items) != visibleJobLimit {
+					t.Fatalf("object=%t count=%d: items=%d err=%v; want %d", object, count, len(items), err, visibleJobLimit)
+				}
+				if items[0].JID != fmt.Sprintf("202609010000%08d", 500) ||
+					items[len(items)-1].JID != fmt.Sprintf("202609010000%08d", 451) {
+					t.Fatalf("object=%t count=%d: retained window is not the newest %d", object, count, visibleJobLimit)
+				}
+			default:
+				if err != nil || len(items) != count {
+					t.Fatalf("object=%t count=%d: items=%d err=%v; want %d", object, count, len(items), err, count)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("object=%t count=%d: list calls = %d; want 1", object, count, calls)
+			}
+		}
 	}
 }

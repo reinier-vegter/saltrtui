@@ -24,6 +24,10 @@ polls back off. History is in-memory only, bounded to five minutes/300 samples.
 - Preview target IDs and run finite commands against a selected minion.
 - Review and explicitly confirm minion key changes or a selected minion's highstate.
 
+Conclusive job `OK`/`FAIL` badges are kept in the local user cache for up to 48
+hours, scoped to the selected Salt configuration directory, so a restart shows
+them immediately. Full job returns remain memory-only.
+
 ## Requirements
 
 - Linux and macOS on amd64 or arm64 are supported **release targets**. The currently published `v0.0.2` predates this matrix and provides Linux amd64 only; the next stable release will publish all four assets. Linux artifacts are smoke-tested on Ubuntu 24.04 and Debian bookworm for both architectures. Cross-built macOS binaries require native validation on a Mac.

@@ -24,9 +24,12 @@ const outputLimit = 4 << 20
 const (
 	maxStateTopTargets = 512
 	maxStateTopArgSize = 64 << 10
-)
 
-var jidPattern = regexp.MustCompile(`^[0-9]{14,24}$`)
+	// rawJobWindow bounds the single cache listing before filtering.
+	// visibleJobLimit bounds the meaningful jobs retained for the Jobs view.
+	rawJobWindow    = 500
+	visibleJobLimit = 50
+)
 
 // Salt 3008.3 can emit Python object-cleanup warnings after a runner returns
 // valid JSON. Permit only the observed complete lines; never ignore unrelated
@@ -279,7 +282,7 @@ type jobInfo struct {
 }
 
 func summary(jid, function string, target json.RawMessage, targetType, startTime, errorText string) (jobs.Summary, error) {
-	if !jidPattern.MatchString(jid) || function == "" || len(target) == 0 || startTime == "" || errorText != "" {
+	if !jobs.ValidJID(jid) || function == "" || len(target) == 0 || startTime == "" || errorText != "" {
 		return jobs.Summary{}, errors.New("invalid or expired job metadata")
 	}
 	var value any
@@ -307,7 +310,7 @@ func summary(jid, function string, target json.RawMessage, targetType, startTime
 }
 
 func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
-	data, err := g.invoke(ctx, "salt-run", "jobs.list_jobs_filter", "50", "--out=json", "--no-color")
+	data, err := g.invoke(ctx, "salt-run", "jobs.list_jobs_filter", fmt.Sprint(rawJobWindow), "--out=json", "--no-color")
 	if err != nil {
 		return nil, fmt.Errorf("recent jobs: %w", err)
 	}
@@ -327,19 +330,24 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 	}
 	// The outer identity is authoritative: a map key or the array's JID.
 	// A redundant inner jid field, a duplicate cache record, or a malformed
-	// per-entry payload must not hide every healthy row.
+	// per-entry payload must not hide every healthy row. Valid SaltTUI
+	// inspection runners are hidden before duplicate or validation handling,
+	// so they are not malformed neighbours.
 	appendJob := func(jid string, value json.RawMessage) {
-		if !jidPattern.MatchString(jid) {
+		if !jobs.ValidJID(jid) {
 			skip(errors.New("invalid JID in cache entry"))
-			return
-		}
-		if seen[jid] {
-			skip(nil)
 			return
 		}
 		var info jobListInfo
 		if err := decode(value, &info); err != nil {
 			skip(err)
+			return
+		}
+		if jobs.IsInspectionFunction(info.Function) {
+			return
+		}
+		if seen[jid] {
+			skip(nil)
 			return
 		}
 		item, err := summary(jid, info.Function, info.Target, info.TargetType, info.StartTime, info.Error)
@@ -356,7 +364,7 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 		if err := decode(document, &raw); err != nil || raw == nil {
 			return nil, errors.New("recent jobs: invalid cache response")
 		}
-		if len(raw) > 50 {
+		if len(raw) > rawJobWindow {
 			return nil, errors.New("recent jobs: cache exceeded bounded listing")
 		}
 		for jid, value := range raw {
@@ -367,7 +375,7 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 		if err := decode(document, &raw); err != nil || raw == nil {
 			return nil, errors.New("recent jobs: invalid cache response")
 		}
-		if len(raw) > 50 {
+		if len(raw) > rawJobWindow {
 			return nil, errors.New("recent jobs: cache exceeded bounded listing")
 		}
 		for _, value := range raw {
@@ -390,11 +398,14 @@ func (g *Gateway) ListRecentJobs(ctx context.Context) ([]jobs.Summary, error) {
 		return nil, errors.New("recent jobs: no valid cache entries")
 	}
 	jobs.Sort(result)
+	if len(result) > visibleJobLimit {
+		result = result[:visibleJobLimit]
+	}
 	return result, nil
 }
 
 func (g *Gateway) ReadJob(ctx context.Context, jid string) (jobs.Detail, error) {
-	if !jidPattern.MatchString(jid) {
+	if !jobs.ValidJID(jid) {
 		return jobs.Detail{}, errors.New("invalid job ID")
 	}
 	data, err := g.invoke(ctx, "salt-run", "jobs.list_job", jid, "--out=json", "--no-color")

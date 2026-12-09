@@ -98,8 +98,8 @@ func jobsFixture() (JobsViewData, []string) {
 		"20260926110000000000": JobFail,
 		"20260926100000000000": JobPending,
 		"20260925090000000000": JobUnknown,
-		"20260925080000000000": JobUnknown,
-		"20260924070000000000": JobUnknown,
+		"20260925080000000000": JobUnread,
+		"20260924070000000000": JobUnread,
 	}
 	return JobsViewData{
 		Width: 120, Height: 25, Context: "/etc/salt", Focus: 0,
@@ -123,7 +123,7 @@ func TestJobsFixtureWideFrame(t *testing.T) {
 		t.Errorf("non-contiguous day header not repeated: %d occurrences", strings.Count(view, "2026-09-26"))
 	}
 	// All badge states, distinguishable after ANSI stripping.
-	for _, text := range []string{"✓ OK", "✗ FAIL", "PENDING", "UNKNOWN"} {
+	for _, text := range []string{"✓ OK", "✗ FAIL", "PENDING", "UNKNOWN", "NOT LOADED"} {
 		if !strings.Contains(view, text) {
 			t.Errorf("wide frame missing badge %q", text)
 		}
@@ -236,6 +236,21 @@ func TestJobsDetailShowsRawStartDuringError(t *testing.T) {
 		strings.Contains(view, "Returns not loaded yet.") ||
 		!strings.Contains(view, "stale/error") {
 		t.Fatalf("error state lost the raw summary metadata: %s", view)
+	}
+}
+
+func TestJobsHelpDescribesAutomaticAndLiveLimits(t *testing.T) {
+	help := strings.Join(jobsHelpLines(100), "\n")
+	for _, text := range []string{
+		"Up to 50 recent jobs load cached outcomes automatically, two at a time.",
+		"PENDING means queued or reading cached returns locally",
+		"NOT LOADED means no outcome read has started",
+		"Live events can prove an outcome, but gaps make positive-only evidence UNKNOWN.",
+		"Salt cache-inspection runner jobs are hidden from this list.",
+	} {
+		if !strings.Contains(help, text) {
+			t.Errorf("help missing %q:\n%s", text, help)
+		}
 	}
 }
 

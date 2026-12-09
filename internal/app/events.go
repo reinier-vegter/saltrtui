@@ -80,6 +80,7 @@ func (m *Model) restartEvents() tea.Cmd {
 	m.eventGeneration++
 	m.event.lossBase = m.event.streamDropped
 	m.event.status = "Listener restarted; events during this gap cannot be replayed"
+	m.taintInconclusiveJobs()
 	if m.eventBackend == nil {
 		m.event.status = "event listener unavailable"
 		return nil
@@ -154,11 +155,13 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		if value.err != nil {
 			m.event.status = value.err.Error()
+			m.taintInconclusiveJobs()
 			m.stopEvents()
 			return *m, nil, true
 		}
 		if value.stream == nil {
 			m.event.status = "event listener returned no stream; press r to retry"
+			m.taintInconclusiveJobs()
 			m.stopEvents()
 			return *m, nil, true
 		}
@@ -170,15 +173,18 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		if total := m.event.lossBase + value.update.Dropped; total > m.event.streamDropped {
 			m.event.streamDropped = total
+			m.taintInconclusiveJobs()
 		}
 		if !value.ok || value.update.Err != nil {
 			m.event.status = "listener disconnected; events during this gap cannot be replayed"
 			if value.update.Err != nil {
 				m.event.status = value.update.Err.Error() + "; events during this gap cannot be replayed"
 			}
+			m.taintInconclusiveJobs()
 			m.stopEvents()
 			return *m, nil, true
 		}
+		m.observeJobEvent(value.update.Record)
 		oldSelected, oldPosition := m.event.selected, -1
 		if m.event.paused {
 			for i, idx := range m.eventIndices() {

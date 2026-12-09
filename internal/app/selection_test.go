@@ -29,7 +29,7 @@ func mouseUpdate(m Model, msg tea.MouseMsg) (Model, tea.Cmd) {
 }
 
 func TestJobsMouseSelectionRequestsExactClipboardText(t *testing.T) {
-	m, _, _ := openJobsFixture(t, 120, 24)
+	m, _ := openJobsFixture(t, 120, 24)
 	if got := m.View().MouseMode; got != tea.MouseModeCellMotion {
 		t.Fatalf("mouse mode = %v; want cell motion", got)
 	}
@@ -62,7 +62,7 @@ func TestJobsMouseSelectionRequestsExactClipboardText(t *testing.T) {
 }
 
 func TestJobsMouseDragCannotCopyAdjacentPanel(t *testing.T) {
-	m, _, _ := openJobsFixture(t, 120, 24)
+	m, _ := openJobsFixture(t, 120, 24)
 	content := m.View().Content
 	x, y := selectionTextPoint(t, content, "state.highstate")
 	rightX, rightY := selectionTextPoint(t, content, "JID:")
@@ -79,7 +79,7 @@ func TestJobsMouseDragCannotCopyAdjacentPanel(t *testing.T) {
 }
 
 func TestMouseSelectionIgnoresChromeAndInvalidatesResize(t *testing.T) {
-	m, _, _ := openJobsFixture(t, 120, 24)
+	m, _ := openJobsFixture(t, 120, 24)
 	m, cmd := mouseUpdate(m, tea.MouseClickMsg{X: 2, Y: m.height - 1, Button: tea.MouseLeft})
 	m, _ = mouseUpdate(m, tea.MouseMotionMsg{X: 8, Y: m.height - 1, Button: tea.MouseLeft})
 	m, cmd = mouseUpdate(m, tea.MouseReleaseMsg{X: 8, Y: m.height - 1, Button: tea.MouseLeft})
@@ -99,7 +99,11 @@ func TestMouseSelectionIgnoresChromeAndInvalidatesResize(t *testing.T) {
 }
 
 func TestMouseSelectionInvalidatesAsynchronousFrameChange(t *testing.T) {
-	m, _, _ := openJobsFixture(t, 120, 24)
+	m, _ := openJobsFixture(t, 120, 24)
+	// Start the selected job's detail read, then return focus to the list
+	// while it is still in flight.
+	m, _ = stepKey(m, tea.KeyEnter)
+	m, _ = stepKey(m, tea.KeyTab)
 	content := m.View().Content
 	x, y := selectionTextPoint(t, content, "state.highstate")
 	m, _ = mouseUpdate(m, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
@@ -112,7 +116,7 @@ func TestMouseSelectionInvalidatesAsynchronousFrameChange(t *testing.T) {
 }
 
 func TestMouseSelectionBlocksModalBackground(t *testing.T) {
-	m, _, _ := openJobsFixture(t, 120, 24)
+	m, _ := openJobsFixture(t, 120, 24)
 	m.activeView, m.graph.open, m.graph.id = 0, true, "web-01"
 	// This is visible Fleet body content outside the centered graph. Modal
 	// policy must reject it even though Fleet ordinarily declares this panel.
@@ -138,7 +142,7 @@ func TestMouseSelectionBlocksModalBackground(t *testing.T) {
 func TestMouseSelectionCannotReviveAcrossIntermediateFrame(t *testing.T) {
 	for _, copied := range []bool{false, true} {
 		t.Run(fmt.Sprintf("copied=%t", copied), func(t *testing.T) {
-			m, _, _ := openJobsFixture(t, 120, 24)
+			m, _ := openJobsFixture(t, 120, 24)
 			original := m.View().Content
 			x, y := selectionTextPoint(t, original, "state.highstate")
 			m, _ = mouseUpdate(m, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})

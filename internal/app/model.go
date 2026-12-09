@@ -19,26 +19,6 @@ import (
 	"saltrtui/internal/ui"
 )
 
-type jobsLoaded struct {
-	context string
-	request int
-	items   []jobs.Summary
-	at      time.Time
-	err     error
-}
-type jobLoaded struct {
-	context string
-	request int
-	jid     string
-	value   jobs.Detail
-	at      time.Time
-	err     error
-}
-type jobDetail struct {
-	observation fleet.Observation[jobs.Detail]
-	request     int
-}
-
 type keysLoaded struct {
 	context string
 	request int
@@ -98,7 +78,16 @@ type Model struct {
 	jobRequest                                          int
 	jobList                                             fleet.Observation[[]jobs.Summary]
 	jobDetails                                          map[string]jobDetail
+	jobQueue                                            []jobTask
+	jobActive                                           map[string]jobActive
+	jobLive                                             map[string]jobs.LiveEvidence
+	jobLiveUnseen                                       []string
+	jobPersisted                                        map[string]jobPersistedBadge
+	jobBadgesDirty                                      bool
+	jobBadgesGeneration                                 uint64
+	jobBadgesScheduled                                  uint64
 	context                                             string
+	cacheContext                                        string
 	search                                              textinput.Model
 	detailSearch                                        textinput.Model
 	width                                               int
@@ -116,7 +105,7 @@ type Model struct {
 	presence                                            fleet.Observation[[]string]
 	details                                             map[string]detail
 	version                                             string
-	updateStore                                         *cache.Store
+	cacheStore                                          *cache.Store
 	installation                                        release.Installation
 	availableUpdate                                     string
 	updateInstalled                                     bool
@@ -158,10 +147,12 @@ func NewWithHighstate(backend fleet.Gateway, jobBackend jobs.Gateway, consoleBac
 	return NewWithUpdates(backend, jobBackend, consoleBackend, eventBackend, metricBackend, keyBackend, highstateBackend, configDir, altScreen, "dev", nil)
 }
 
-// NewWithUpdates is the full constructor: version and updateStore enable the
-// background release check and in-app updater. Callers without either value
-// get a Model that never advertises or performs an update.
-func NewWithUpdates(backend fleet.Gateway, jobBackend jobs.Gateway, consoleBackend console.Gateway, eventBackend events.Gateway, metricBackend metrics.Gateway, keyBackend keys.Gateway, highstateBackend highstate.Gateway, configDir string, altScreen bool, version string, updateStore *cache.Store) Model {
+// NewWithUpdates is the full constructor: version and cacheStore enable the
+// background release check, the in-app updater, and the bounded persisted Jobs
+// badge baseline. Callers without a store get a Model that never advertises or
+// performs an update and never restores or persists badges.
+func NewWithUpdates(backend fleet.Gateway, jobBackend jobs.Gateway, consoleBackend console.Gateway, eventBackend events.Gateway, metricBackend metrics.Gateway, keyBackend keys.Gateway, highstateBackend highstate.Gateway, configDir string, altScreen bool, version string, cacheStore *cache.Store) Model {
+	cacheContext := configDir
 	if configDir == "" {
 		configDir = "Salt defaults"
 	}
@@ -178,9 +169,12 @@ func NewWithUpdates(backend fleet.Gateway, jobBackend jobs.Gateway, consoleBacke
 	jobInput.Placeholder = "filter jobs"
 	jobInput.SetWidth(24)
 	assignmentBackend, _ := backend.(assignments.Gateway)
-	m := Model{backend: backend, jobBackend: jobBackend, consoleBackend: consoleBackend, eventBackend: eventBackend, metricBackend: metricBackend, keyBackend: keyBackend, highstateBackend: highstateBackend, assignmentBackend: assignmentBackend, key: newKeyState(), event: newEventState(), consoles: make(map[string]*consoleState), jobSearch: jobInput, jobDetails: make(map[string]jobDetail), context: configDir, altScreen: altScreen, search: input, detailSearch: grainInput, details: make(map[string]detail),
+	m := Model{backend: backend, jobBackend: jobBackend, consoleBackend: consoleBackend, eventBackend: eventBackend, metricBackend: metricBackend, keyBackend: keyBackend, highstateBackend: highstateBackend, assignmentBackend: assignmentBackend, key: newKeyState(), event: newEventState(), consoles: make(map[string]*consoleState), jobSearch: jobInput, jobDetails: make(map[string]jobDetail), jobActive: make(map[string]jobActive), jobLive: make(map[string]jobs.LiveEvidence), jobPersisted: make(map[string]jobPersistedBadge), context: configDir, cacheContext: cacheContext, altScreen: altScreen, search: input, detailSearch: grainInput, details: make(map[string]detail),
 		keys: fleet.Observation[[]string]{Busy: true}, presence: fleet.Observation[[]string]{Busy: true},
-		version: version, updateStore: updateStore}
+		version: version, cacheStore: cacheStore}
+	if cacheStore != nil {
+		m.loadJobBadges(cacheStore, time.Now())
+	}
 	m.workCtx, m.workCancel = context.WithCancel(context.Background())
 	if eventBackend != nil {
 		m.event.lifetime, m.event.lifetimeCancel = context.WithCancel(context.Background())
@@ -190,247 +184,13 @@ func NewWithUpdates(backend fleet.Gateway, jobBackend jobs.Gateway, consoleBacke
 	return m
 }
 
-func (m *Model) visibleJobs() []jobs.Summary {
-	return jobs.Filter(m.jobList.Value, m.jobSearch.Value())
-}
-
-func (m *Model) alignJobSelection() {
-	items := m.visibleJobs()
-	for _, job := range items {
-		if job.JID == m.selectedJob {
-			return
-		}
-	}
-	m.selectedJob = ""
-	if len(items) > 0 {
-		m.selectedJob = items[0].JID
-	}
-	m.jobOffset = 0
-	m.jobDetailOffset = 0
-}
-
-func (m *Model) moveJob(delta int) {
-	items := m.visibleJobs()
-	if len(items) == 0 {
-		return
-	}
-	index := 0
-	for i, job := range items {
-		if job.JID == m.selectedJob {
-			index = i
-			break
-		}
-	}
-	index = max(0, min(len(items)-1, index+delta))
-	if m.selectedJob != items[index].JID {
-		m.jobDetailOffset = 0
-	}
-	m.selectedJob = items[index].JID
-	m.clampJobOffset()
-}
-
-// clampJobOffset keeps the selected job's composed line — including date
-// headers — inside the rendered list window.
-func (m *Model) clampJobOffset() {
-	capacity, present := ui.JobsListCapacity(m.width, m.height, m.jobFocus, m.help)
-	if !present {
-		return
-	}
-	rows := jobs.ComposeRows(m.visibleJobs())
-	offset, _ := jobs.WindowOffset(rows, m.selectedJob, m.jobOffset, capacity)
-	m.jobOffset = offset
-}
-
-func (m *Model) loadJobs() tea.Cmd {
-	if m.jobBackend == nil || m.jobList.Busy {
-		return nil
-	}
-	m.jobRequest++
-	m.jobList.Busy = true
-	ctxID, req, backend := m.context, m.jobRequest, m.jobBackend
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
-		defer cancel()
-		items, err := backend.ListRecentJobs(ctx)
-		return jobsLoaded{ctxID, req, items, time.Now(), err}
-	}
-}
-
-// readJobDetail launches one bounded cache read for a JID without touching
-// focus. At most one read per JID is in flight; the result is accepted only
-// for the current context and the entry's latest request.
-func (m *Model) readJobDetail(jid string) tea.Cmd {
-	if jid == "" || m.jobBackend == nil {
-		return nil
-	}
-	entry := m.jobDetails[jid]
-	if entry.observation.Busy {
-		return nil
-	}
-	entry.request++
-	entry.observation.Busy = true
-	m.jobDetails[jid] = entry
-	ctxID, req, backend := m.context, entry.request, m.jobBackend
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
-		defer cancel()
-		value, err := backend.ReadJob(ctx, jid)
-		return jobLoaded{ctxID, req, jid, value, time.Now(), err}
-	}
-}
-
-func (m *Model) loadJob() tea.Cmd {
-	m.jobFocus = 1
-	return m.readJobDetail(m.selectedJob)
-}
-
-// reconcileJobReads schedules outcome reads for exactly the job rows
-// rendered in the current list viewport: after filtering, header insertion,
-// scrolling, focus, and sizing. Headers, hidden rows, cached or errored
-// details, and rows already in flight never trigger reads, and nothing is
-// scheduled while no list panel is rendered.
-func (m *Model) reconcileJobReads() tea.Cmd {
-	if m.activeView != 1 || m.help || m.jobBackend == nil {
-		return nil
-	}
-	capacity, present := ui.JobsListCapacity(m.width, m.height, m.jobFocus, m.help)
-	if !present {
-		return nil
-	}
-	rows := jobs.ComposeRows(m.visibleJobs())
-	offset, _ := jobs.WindowOffset(rows, m.selectedJob, m.jobOffset, capacity)
-	m.jobOffset = offset
-	var cmds []tea.Cmd
-	for _, row := range rows[offset:min(offset+capacity, len(rows))] {
-		if row.Header {
-			continue
-		}
-		entry, ok := m.jobDetails[row.Job.JID]
-		if ok && (entry.observation.Busy || !entry.observation.At.IsZero() || entry.observation.Err != nil) {
-			continue
-		}
-		if cmd := m.readJobDetail(row.Job.JID); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	}
-	return tea.Batch(cmds...)
-}
-
-func (m Model) jobsViewData() ui.JobsViewData {
-	entry := m.jobDetails[m.selectedJob]
-	items := m.visibleJobs()
-	start := ""
-	badges := make(map[string]ui.JobBadge, len(items))
-	for _, job := range items {
-		badges[job.JID] = m.jobBadge(job.JID)
-		if job.JID == m.selectedJob {
-			start = job.StartTime
-		}
-	}
-	return ui.JobsViewData{Context: m.context, Width: m.width, Height: m.height, Focus: m.jobFocus, Offset: m.jobOffset, DetailOffset: m.jobDetailOffset, HelpOffset: m.jobHelpOffset, Help: m.help, Searching: m.jobSearch.Focused(), Query: m.jobSearch.Value(), Search: m.jobSearch.View(), Selected: m.selectedJob, SelectedStartTime: start, Badges: badges, Items: items, List: ui.Source{At: m.jobList.At, Err: m.jobList.Err, Busy: m.jobList.Busy}, Detail: ui.Source{At: entry.observation.At, Err: entry.observation.Err, Busy: entry.observation.Busy}, Job: entry.observation.Value}
-}
-
-// jobBadge derives a row badge from the shared detail cache. A cached
-// outcome survives later refreshes or errors; PENDING means only that the
-// local outcome read is in flight.
-func (m Model) jobBadge(jid string) ui.JobBadge {
-	entry, ok := m.jobDetails[jid]
-	if !ok {
-		return ui.JobUnknown
-	}
-	if !entry.observation.At.IsZero() {
-		switch entry.observation.Value.Outcome() {
-		case jobs.OutcomeOK:
-			return ui.JobOK
-		case jobs.OutcomeFail:
-			return ui.JobFail
-		}
-		return ui.JobUnknown
-	}
-	if entry.observation.Busy {
-		return ui.JobPending
-	}
-	return ui.JobUnknown
-}
-
-func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.PasteMsg:
-		if m.jobSearch.Focused() {
-			var cmd tea.Cmd
-			m.jobSearch, cmd = m.jobSearch.Update(msg)
-			m.alignJobSelection()
-			return m, tea.Batch(cmd, m.reconcileJobReads())
-		}
-	case tea.KeyPressMsg:
-		key := msg.String()
-		if key == "ctrl+c" {
-			return m, tea.Quit
-		}
-		if m.help {
-			if key == "esc" || key == "?" || key == "q" {
-				m.help = false
-				return m, m.reconcileJobReads()
-			}
-			delta := scrollDelta(key, ui.PageRows(m.height, 1, false))
-			m.jobHelpOffset = max(0, min(m.jobHelpOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 2)))
-			return m, nil
-		}
-		if m.jobSearch.Focused() {
-			if key == "enter" || key == "esc" {
-				m.jobSearch.Blur()
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.jobSearch, cmd = m.jobSearch.Update(msg)
-			m.alignJobSelection()
-			return m, tea.Batch(cmd, m.reconcileJobReads())
-		}
-		if cmd, handled := m.switchWorkspace(key); handled {
-			return m, cmd
-		}
-		switch key {
-		case "q":
-			m.stopEvents()
-			return m, tea.Quit
-		case "?":
-			m.help = true
-			m.jobHelpOffset = 0
-		case "/":
-			if m.jobFocus == 0 {
-				return m, m.jobSearch.Focus()
-			}
-		case "tab", "shift+tab":
-			m.jobFocus = 1 - m.jobFocus
-			return m, m.reconcileJobReads()
-		case "esc":
-			m.jobFocus = 0
-			return m, m.reconcileJobReads()
-		case "r":
-			if m.jobFocus == 0 {
-				return m, m.loadJobs()
-			}
-			return m, m.loadJob()
-		case "enter":
-			return m, m.loadJob()
-		case "up", "down", "pgup", "pgdown":
-			delta := scrollDelta(key, ui.PageRows(m.height, 1, false))
-			if m.jobFocus == 0 {
-				m.moveJob(delta)
-				return m, m.reconcileJobReads()
-			}
-			m.jobDetailOffset = max(0, min(m.jobDetailOffset+delta, ui.JobsScrollLimit(m.jobsViewData(), 1)))
-		}
-	}
-	return m, nil
-}
-
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(m.refreshCmds(), m.eventStartCmd(), m.updateCheckCmd())
 }
 
 // Close releases the long-lived listener even when Run stops without a keypress.
 func (m *Model) Close() {
+	m.saveJobBadgesNow()
 	if m.updateCancel != nil {
 		m.updateCancel()
 		m.updateCancel = nil
@@ -491,7 +251,7 @@ func (m *Model) switchWorkspace(key string) (tea.Cmd, bool) {
 		if m.jobList.At.IsZero() && m.jobList.Err == nil {
 			return m.loadJobs(), true
 		}
-		return m.reconcileJobReads(), true
+		return nil, true
 	case "a":
 		return m.openAssignments(), true
 	case "e":
@@ -626,26 +386,23 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.jobList.Busy, m.jobList.Err = false, msg.err
 		if msg.err == nil {
+			firstSnapshot := m.jobList.At.IsZero()
 			items := append([]jobs.Summary(nil), msg.items...)
 			jobs.Sort(items)
+			if len(items) > maxRetainedJobs {
+				items = items[:maxRetainedJobs]
+			}
 			m.jobList.Value, m.jobList.At = items, msg.at
 			m.alignJobSelection()
-		}
-		return m, m.reconcileJobReads()
-	case jobLoaded:
-		entry, ok := m.jobDetails[msg.jid]
-		if msg.context != m.context || !ok || msg.request != entry.request {
-			return m, nil
-		}
-		entry.observation.Busy, entry.observation.Err = false, msg.err
-		if msg.err == nil {
-			entry.observation.Value, entry.observation.At = msg.value, msg.at
-		}
-		m.jobDetails[msg.jid] = entry
-		if m.selectedJob == msg.jid {
-			m.jobDetailOffset = min(m.jobDetailOffset, ui.JobsScrollLimit(m.jobsViewData(), 1))
+			m.prunePersistedJobBadges(msg.at)
+			m.reconcileJobReads(firstSnapshot)
+			cmd := tea.Batch(m.startJobReads(), m.saveJobBadgesCmd())
+			return m, cmd
 		}
 		return m, nil
+	case jobLoaded:
+		cmd := m.jobReadFinished(msg)
+		return m, cmd
 	case keysLoaded:
 		if msg.context != m.context || msg.request != m.request {
 			return m, nil
@@ -718,7 +475,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.assignments.detailOffset = min(m.assignments.detailOffset, ui.AssignmentsScrollLimit(m.assignmentsViewData(), 1))
 			m.assignments.filter.SetWidth(max(1, min(32, ui.TargetWidth(m.width)-4)))
 		}
-		return m, m.reconcileJobReads()
+		return m, nil
 	case tea.PasteMsg:
 		if m.activeView == 7 || m.activeView == 8 {
 			return m, nil

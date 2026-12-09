@@ -28,6 +28,12 @@ func typeText(m Model, text string) Model {
 	return update(m, tea.KeyPressMsg{Code: []rune(text)[0], Text: text})
 }
 
+// stepPress executes the commands returned by a keypress, so a test can
+// observe whether that interaction launched I/O.
+func stepPress(m Model, code rune) (Model, []tea.Msg) {
+	return step(m, tea.KeyPressMsg{Code: code})
+}
+
 func TestAlternateScreenResizeAndFocusedScrolling(t *testing.T) {
 	m := New(fakeGateway{}, "master-a", true)
 	if !m.View().AltScreen || New(fakeGateway{}, "master-a", false).View().AltScreen {

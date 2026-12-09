@@ -45,11 +45,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	backend := saltcli.New(*configDir)
-	updateStore, err := cache.NewStore()
+	cacheStore, err := cache.NewStore()
 	if err != nil {
-		updateStore = nil
+		cacheStore = nil
 	}
-	model := app.NewWithUpdates(backend, backend, backend, backend, backend, backend, backend, *configDir, !*noAltScreen, version, updateStore)
+	model := app.NewWithUpdates(backend, backend, backend, backend, backend, backend, backend, *configDir, !*noAltScreen, version, cacheStore)
 	defer model.Close()
 	result, err := tea.NewProgram(model).Run()
 	if stopped, ok := result.(app.Model); ok {

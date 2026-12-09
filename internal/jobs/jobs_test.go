@@ -302,3 +302,229 @@ func TestFilterStillMatchesJID(t *testing.T) {
 		t.Fatalf("unexpected match: %+v", got)
 	}
 }
+
+func TestIsInspectionFunctionExact(t *testing.T) {
+	for _, function := range []string{
+		"runner.jobs.list_job", "runner.jobs.list_jobs_filter", "runner.jobs.list_jobs",
+		"runner.jobs.lookup_jid", "runner.jobs.print_job", "runner.jobs.exit_success",
+		"runner.jobs.last_run",
+	} {
+		if !IsInspectionFunction(function) {
+			t.Errorf("%q is not hidden", function)
+		}
+	}
+	for _, function := range []string{
+		"", "runner.jobs", "runner.jobs.", "runner.state.orchestrate", "state.orchestrate",
+		"runner.jobs.list_job_custom", "runner.jobs.list_jobs_filter ", "runner.jobs.list_jobx",
+		"jobs.list_job",
+	} {
+		if IsInspectionFunction(function) {
+			t.Errorf("%q was hidden by a prefix/near-miss match", function)
+		}
+	}
+}
+
+func TestValidJID(t *testing.T) {
+	for _, id := range []string{"12345678901234", "123456789012345678901234"} {
+		if !ValidJID(id) {
+			t.Errorf("%q rejected", id)
+		}
+	}
+	for _, id := range []string{"", "1234567890123", "1234567890123456789012345", "2026092512400000000a", " 20260925124000000000", "-20260925124000000000"} {
+		if ValidJID(id) {
+			t.Errorf("%q accepted", id)
+		}
+	}
+}
+
+func TestLiveEvidenceOutcome(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func() LiveEvidence
+		want  Outcome
+	}{
+		{
+			name: "positive return without new",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveReturn("a", i(0), b(true))
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "new with empty expected set",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew(nil)
+				_ = e.ObserveReturn("a", i(0), b(true))
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "missing expected return",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a", "b"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "all expected positive",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a", "b"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				_ = e.ObserveReturn("b", nil, b(true))
+				return e
+			},
+			want: OutcomeOK,
+		},
+		{
+			name: "additional positive minion",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), nil)
+				_ = e.ObserveReturn("extra", i(0), nil)
+				return e
+			},
+			want: OutcomeOK,
+		},
+		{
+			name: "additional failed minion",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), nil)
+				_ = e.ObserveReturn("extra", i(1), nil)
+				return e
+			},
+			want: OutcomeFail,
+		},
+		{
+			name: "explicit expected failure",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", nil, b(false))
+				return e
+			},
+			want: OutcomeFail,
+		},
+		{
+			name: "ambiguous return",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", nil, nil)
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "tainted positive evidence",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				e.Taint()
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "tainted explicit failure remains conclusive",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(2), nil)
+				e.Taint()
+				return e
+			},
+			want: OutcomeFail,
+		},
+		{
+			name: "duplicate failure dominates positive",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				_ = e.ObserveReturn("a", nil, b(false))
+				return e
+			},
+			want: OutcomeFail,
+		},
+		{
+			name: "duplicate positive cannot clear failure",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", nil, b(false))
+				_ = e.ObserveReturn("a", i(0), b(true))
+				return e
+			},
+			want: OutcomeFail,
+		},
+		{
+			name: "expected set expansion reopens unknown",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				_ = e.ObserveNew([]string{"a", "b"})
+				return e
+			},
+			want: OutcomeUnknown,
+		},
+		{
+			name: "expected set expansion completed",
+			build: func() LiveEvidence {
+				var e LiveEvidence
+				_ = e.ObserveNew([]string{"a"})
+				_ = e.ObserveReturn("a", i(0), b(true))
+				_ = e.ObserveNew([]string{"a", "b"})
+				_ = e.ObserveReturn("b", i(0), b(true))
+				return e
+			},
+			want: OutcomeOK,
+		},
+	}
+	for _, test := range tests {
+		evidence := test.build()
+		if got := evidence.Outcome(); got != test.want {
+			t.Errorf("%s: Outcome = %v; want %v", test.name, got, test.want)
+		}
+		if got := evidence.Conclusive(); got != (test.want != OutcomeUnknown) {
+			t.Errorf("%s: Conclusive = %v; want %v", test.name, got, test.want != OutcomeUnknown)
+		}
+	}
+}
+
+func TestLiveEvidenceInputValidationAndTaint(t *testing.T) {
+	var invalid LiveEvidence
+	if err := invalid.ObserveNew([]string{"ok", ""}); err == nil {
+		t.Fatal("empty expected minion accepted")
+	}
+	if err := invalid.ObserveReturn("bad\x00id", nil, b(true)); err == nil {
+		t.Fatal("control character in returned minion accepted")
+	}
+
+	var evidence LiveEvidence
+	_ = evidence.ObserveNew([]string{"a"})
+	_ = evidence.ObserveReturn("a", nil, b(true))
+	if evidence.Outcome() != OutcomeOK {
+		t.Fatal("valid evidence did not become OK")
+	}
+	evidence.Taint()
+	if !evidence.Tainted() {
+		t.Fatal("taint flag not retained")
+	}
+	_ = evidence.ObserveReturn("a", i(0), b(true))
+	if evidence.Outcome() != OutcomeUnknown {
+		t.Fatal("later returns cleared taint")
+	}
+}
