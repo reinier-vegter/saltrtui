@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,6 +28,13 @@ const (
 	// current snapshot. Evidence for current snapshot JIDs is retained
 	// separately.
 	maxLiveJobEvidence = 50
+	// jobRefreshDelay lets the master write the triggering job-cache record
+	// after it publishes the new event. It is a one-shot coalescing delay, not
+	// a polling interval or a proven returner-visibility bound.
+	jobRefreshDelay = 300 * time.Millisecond
+	// maxJobNotifications bounds pending, covered, missing, and waiting-manual
+	// event notifications together so a continuous stream cannot grow state.
+	maxJobNotifications = 50
 )
 
 type jobsLoaded struct {
@@ -60,6 +68,41 @@ type jobTask struct {
 type jobActive struct {
 	request  int
 	explicit bool
+}
+
+// jobRefreshTick is the single logical one-shot timer for event-triggered list
+// reconciliation. The generation rejects a tick superseded by a manual refresh,
+// a failure, or a later batch schedule.
+type jobRefreshTick struct {
+	context    string
+	generation int
+}
+
+// jobListTrigger distinguishes first opening, an armed event batch, and the
+// explicit list-focused r recovery path.
+type jobListTrigger int
+
+const (
+	jobListOpen jobListTrigger = iota
+	jobListEvent
+	jobListManual
+)
+
+// jobNotifyState tracks one exact valid job-new event through reconciliation.
+// Missing is terminal until a later accepted snapshot contains the JID; it
+// never means "absent from Salt's raw cache".
+type jobNotifyState int
+
+const (
+	jobNotifyPending jobNotifyState = iota
+	jobNotifyCovered
+	jobNotifyMissing
+	jobNotifyWaiting
+)
+
+type jobNotifyEntry struct {
+	jid   string
+	state jobNotifyState
 }
 
 func (m *Model) visibleJobs() []jobs.Summary {
@@ -113,10 +156,40 @@ func (m *Model) clampJobOffset() {
 	m.jobOffset = offset
 }
 
-func (m *Model) loadJobs() tea.Cmd {
-	if m.jobBackend == nil || m.jobList.Busy {
+func (m *Model) loadJobs(trigger jobListTrigger) tea.Cmd {
+	if m.jobBackend == nil || m.workCtx == nil || m.workCtx.Err() != nil {
 		return nil
 	}
+	if trigger == jobListEvent && (!m.jobRefreshArmed || m.jobRefreshHeld || !m.jobHasPendingNotification()) {
+		return nil
+	}
+	if trigger == jobListManual {
+		m.jobRefreshTimer = false
+		m.jobRefreshGeneration++
+		m.jobListManual = true
+		if m.jobMissingNotificationCount() > 0 {
+			m.jobMissChecking = true
+		}
+		if m.jobRefreshHeld {
+			for i := range m.jobNotify {
+				if m.jobNotify[i].state == jobNotifyWaiting {
+					m.jobNotify[i].state = jobNotifyPending
+				}
+			}
+		}
+	}
+	if m.jobList.Busy {
+		// A manual r joins the active request without expanding its fixed
+		// coverage; an event batch never opens a second request.
+		return nil
+	}
+	m.jobOpened = true
+	m.jobRefreshTimer = false
+	m.jobRefreshGeneration++
+	if trigger != jobListManual {
+		m.jobListManual = false
+	}
+	m.markPendingJobNotificationsCovered()
 	m.jobRequest++
 	m.jobList.Busy = true
 	ctxID, req, backend, workCtx := m.context, m.jobRequest, m.jobBackend, m.workCtx
@@ -125,6 +198,171 @@ func (m *Model) loadJobs() tea.Cmd {
 		defer cancel()
 		items, err := backend.ListRecentJobs(ctx)
 		return jobsLoaded{ctxID, req, items, time.Now(), err}
+	}
+}
+
+func (m *Model) jobNotificationIndex(jid string) int {
+	for i, entry := range m.jobNotify {
+		if entry.jid == jid {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Model) jobHasPendingNotification() bool {
+	for _, entry := range m.jobNotify {
+		if entry.state == jobNotifyPending {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) jobMissingNotificationCount() int {
+	count := 0
+	for _, entry := range m.jobNotify {
+		if entry.state == jobNotifyMissing {
+			count++
+		}
+	}
+	return count
+}
+
+// trackJobNotification records one exact valid new event. It is inert before
+// Jobs is opened and while the initial load is unarmed; that load still
+// retains notifications so its accepted snapshot can clear them. Duplicates
+// never rearm a missing or waiting entry, and overflow evicts oldest-first
+// without creating backfill.
+func (m *Model) trackJobNotification(jid string) tea.Cmd {
+	if !m.jobOpened || !jobs.ValidJID(jid) {
+		return nil
+	}
+	// A row already in the accepted snapshot is visible; its new event still
+	// contributes badge evidence, but it must not request another list call.
+	if m.jobRetained(jid) {
+		return nil
+	}
+	if m.jobNotificationIndex(jid) >= 0 {
+		return nil
+	}
+	if len(m.jobNotify) >= maxJobNotifications {
+		m.jobNotify = m.jobNotify[1:]
+		m.jobNotifyIncomplete = true
+	}
+	state := jobNotifyPending
+	if m.jobRefreshHeld {
+		state = jobNotifyWaiting
+	}
+	m.jobNotify = append(m.jobNotify, jobNotifyEntry{jid: jid, state: state})
+	return m.scheduleJobRefresh()
+}
+
+// markPendingJobNotificationsCovered freezes the batch a dispatch owns. Later
+// events stay uncovered and receive their own delay after completion.
+func (m *Model) markPendingJobNotificationsCovered() {
+	for i := range m.jobNotify {
+		if m.jobNotify[i].state == jobNotifyPending {
+			m.jobNotify[i].state = jobNotifyCovered
+		}
+	}
+}
+
+// scheduleJobRefresh starts the one logical 300 ms timer when pending work
+// exists. Additional events do not extend an existing timer.
+func (m *Model) scheduleJobRefresh() tea.Cmd {
+	if m.jobBackend == nil || m.workCtx == nil || m.workCtx.Err() != nil {
+		return nil
+	}
+	if !m.jobOpened || !m.jobRefreshArmed || m.jobRefreshHeld || m.jobRefreshTimer {
+		return nil
+	}
+	if !m.jobHasPendingNotification() {
+		return nil
+	}
+	m.jobRefreshTimer = true
+	m.jobRefreshGeneration++
+	generation, contextID := m.jobRefreshGeneration, m.context
+	return tea.Tick(jobRefreshDelay, func(time.Time) tea.Msg {
+		return jobRefreshTick{contextID, generation}
+	})
+}
+
+// handleJobRefreshTick reconciles a valid one-shot timer. A busy list request
+// leaves pending work in place for completion reconciliation.
+func (m *Model) handleJobRefreshTick(msg jobRefreshTick) tea.Cmd {
+	if m.workCtx == nil || m.workCtx.Err() != nil {
+		return nil
+	}
+	if msg.context != m.context || msg.generation != m.jobRefreshGeneration || !m.jobRefreshTimer {
+		return nil
+	}
+	m.jobRefreshTimer = false
+	if !m.jobRefreshArmed || m.jobRefreshHeld || m.jobList.Busy {
+		return nil
+	}
+	return m.loadJobs(jobListEvent)
+}
+
+// failJobRefresh preserves the last-good snapshot and suspends event-triggered
+// list work until a manual list refresh succeeds. Missing entries keep their
+// recorded state; only unresolved work moves to waiting-manual.
+func (m *Model) failJobRefresh() {
+	m.jobRefreshHeld = true
+	m.jobRefreshTimer = false
+	m.jobRefreshGeneration++
+	m.jobMissChecking = false
+	for i := range m.jobNotify {
+		if m.jobNotify[i].state != jobNotifyMissing {
+			m.jobNotify[i].state = jobNotifyWaiting
+		}
+	}
+}
+
+// reconcileJobNotifications clears notifications present in the accepted
+// snapshot, records covered misses, and leaves uncovered pending work for the
+// next batch. It also lets a later unrelated or manual snapshot clear an older
+// missing entry.
+func (m *Model) reconcileJobNotifications(items []jobs.Summary) {
+	retained := make(map[string]bool, len(items))
+	for _, job := range items {
+		retained[job.JID] = true
+	}
+	kept := m.jobNotify[:0]
+	for _, entry := range m.jobNotify {
+		if retained[entry.jid] {
+			continue
+		}
+		if entry.state == jobNotifyCovered {
+			entry.state = jobNotifyMissing
+		}
+		kept = append(kept, entry)
+	}
+	m.jobNotify = kept
+}
+
+// jobsNotice reports automatic-update/reconciliation state separately from a
+// list invocation error. It never claims absence from Salt's raw cache, and
+// listener copy names the Events restart rather than the Jobs refresh key.
+func (m Model) jobsNotice() string {
+	switch {
+	case m.jobListenerDown:
+		return "Jobs auto-updates incomplete: event listener disconnected; Events r restarts it"
+	case m.jobGap:
+		return "Jobs auto-updates incomplete: event gap; Events r restarts the listener"
+	case m.jobNotifyIncomplete:
+		return "Jobs auto-updates incomplete; press r to refresh"
+	case m.jobMissChecking && m.jobMissingNotificationCount() > 0:
+		return "Checking notified jobs against the latest 50-job snapshot…"
+	}
+	missing := m.jobMissingNotificationCount()
+	switch missing {
+	case 0:
+		return ""
+	case 1:
+		return "1 new job outside the latest 50-job snapshot; press r to refresh"
+	default:
+		return fmt.Sprintf("%d new jobs outside the latest 50-job snapshot; press r to refresh", missing)
 	}
 }
 
@@ -404,6 +642,9 @@ func (m *Model) startJobReads() tea.Cmd {
 		m.jobQueue = nil
 		return nil
 	}
+	if m.workCtx == nil || m.workCtx.Err() != nil {
+		return nil
+	}
 	commands := make([]tea.Cmd, 0, maxActiveJobReads)
 	for len(m.jobActive) < maxActiveJobReads && len(m.jobQueue) > 0 {
 		task := m.jobQueue[0]
@@ -502,7 +743,7 @@ func (m Model) jobsViewData() ui.JobsViewData {
 			start = job.StartTime
 		}
 	}
-	return ui.JobsViewData{Context: m.context, Width: m.width, Height: m.height, Focus: m.jobFocus, Offset: m.jobOffset, DetailOffset: m.jobDetailOffset, HelpOffset: m.jobHelpOffset, Help: m.help, Searching: m.jobSearch.Focused(), Query: m.jobSearch.Value(), Search: m.jobSearch.View(), Selected: m.selectedJob, SelectedStartTime: start, Badges: badges, Items: items, List: ui.Source{At: m.jobList.At, Err: m.jobList.Err, Busy: m.jobList.Busy}, Detail: ui.Source{At: entry.observation.At, Err: entry.observation.Err, Busy: entry.observation.Busy}, Job: entry.observation.Value}
+	return ui.JobsViewData{Context: m.context, Width: m.width, Height: m.height, Focus: m.jobFocus, Offset: m.jobOffset, DetailOffset: m.jobDetailOffset, HelpOffset: m.jobHelpOffset, Help: m.help, Searching: m.jobSearch.Focused(), Query: m.jobSearch.Value(), Search: m.jobSearch.View(), Selected: m.selectedJob, SelectedStartTime: start, Badges: badges, Notice: m.jobsNotice(), Items: items, List: ui.Source{At: m.jobList.At, Err: m.jobList.Err, Busy: m.jobList.Busy}, Detail: ui.Source{At: entry.observation.At, Err: entry.observation.Err, Busy: entry.observation.Busy}, Job: entry.observation.Value}
 }
 
 // jobBadge derives a row badge from merged cached detail and bounded live
@@ -532,31 +773,44 @@ func (m Model) jobBadge(jid string) ui.JobBadge {
 
 // observeJobEvent feeds only the two Jobs badge-relevant event families from
 // the application's single event subscription. Runner events stay visible in
-// Events but never enter Jobs evidence. No Salt read is launched here.
-func (m *Model) observeJobEvent(record events.Record) {
+// Events but never enter Jobs evidence. A valid exact new event may return the
+// one-shot list-refresh timer; every other event returns no command.
+func (m *Model) observeJobEvent(record events.Record) tea.Cmd {
 	fields := strings.Split(record.Tag, "/")
 	if len(fields) < 4 || fields[0] != "salt" || fields[1] != "job" {
-		return
+		return nil
 	}
 	jid := fields[2]
 	if !jobs.ValidJID(jid) {
-		return
+		return nil
 	}
 	switch fields[3] {
 	case "new":
 		if len(fields) != 4 {
-			return
+			return nil
 		}
-		m.observeJobNew(jid, record.Data, record.Observed)
+		if !m.observeJobNew(jid, record.Data, record.Observed) {
+			return nil
+		}
+		return m.trackJobNotification(jid)
 	case "ret":
 		if len(fields) != 5 || fields[4] == "" {
-			return
+			return nil
 		}
 		m.observeJobReturn(jid, fields[4], record.Data, record.Observed)
 	}
+	return nil
 }
 
-func (m *Model) observeJobNew(jid string, data json.RawMessage, at time.Time) {
+// noteUnusableJobNew marks automatic updates incomplete when an exact new
+// event cannot supply usable evidence. It performs no Salt I/O.
+func (m *Model) noteUnusableJobNew() {
+	if m.jobOpened {
+		m.jobNotifyIncomplete = true
+	}
+}
+
+func (m *Model) observeJobNew(jid string, data json.RawMessage, at time.Time) bool {
 	var value struct {
 		JID     string   `json:"jid"`
 		Minions []string `json:"minions"`
@@ -564,21 +818,28 @@ func (m *Model) observeJobNew(jid string, data json.RawMessage, at time.Time) {
 	if err := json.Unmarshal(data, &value); err != nil {
 		m.taintJobLive(jid)
 		m.acceptJobLiveBadge(jid, at)
-		return
+		m.noteUnusableJobNew()
+		return false
 	}
 	if value.JID != "" && value.JID != jid {
 		m.taintJobLive(jid)
 		m.taintJobLive(value.JID)
 		m.acceptJobLiveBadge(jid, at)
-		return
+		m.noteUnusableJobNew()
+		return false
 	}
 	evidence := m.ensureJobLive(jid)
 	if err := evidence.ObserveNew(value.Minions); err != nil {
 		evidence.Taint()
+		m.storeJobLive(jid, evidence)
+		m.acceptJobLiveBadge(jid, at)
+		m.noteUnusableJobNew()
+		return false
 	}
 	m.storeJobLive(jid, evidence)
 	m.dropConclusiveJobPending(jid)
 	m.acceptJobLiveBadge(jid, at)
+	return true
 }
 
 func (m *Model) observeJobReturn(jid, minion string, data json.RawMessage, at time.Time) {
@@ -682,7 +943,7 @@ func (m Model) updateJobs(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.jobFocus = 0
 		case "r":
 			if m.jobFocus == 0 {
-				return m, m.loadJobs()
+				return m, m.loadJobs(jobListManual)
 			}
 			return m, m.loadJob(true)
 		case "enter":

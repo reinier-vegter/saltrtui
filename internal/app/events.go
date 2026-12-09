@@ -81,6 +81,7 @@ func (m *Model) restartEvents() tea.Cmd {
 	m.event.lossBase = m.event.streamDropped
 	m.event.status = "Listener restarted; events during this gap cannot be replayed"
 	m.taintInconclusiveJobs()
+	m.jobGap = true
 	if m.eventBackend == nil {
 		m.event.status = "event listener unavailable"
 		return nil
@@ -148,6 +149,12 @@ func (m *Model) eventMove(delta int) {
 }
 
 func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
+	switch msg.(type) {
+	case eventsStarted, eventNext:
+		if m.workCtx != nil && m.workCtx.Err() != nil {
+			return *m, nil, true
+		}
+	}
 	switch value := msg.(type) {
 	case eventsStarted:
 		if value.context != m.context || value.request != m.eventGeneration || m.event.cancel == nil {
@@ -156,16 +163,21 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		if value.err != nil {
 			m.event.status = value.err.Error()
 			m.taintInconclusiveJobs()
+			m.jobListenerDown = true
+			m.jobGap = true
 			m.stopEvents()
 			return *m, nil, true
 		}
 		if value.stream == nil {
 			m.event.status = "event listener returned no stream; press r to retry"
 			m.taintInconclusiveJobs()
+			m.jobListenerDown = true
+			m.jobGap = true
 			m.stopEvents()
 			return *m, nil, true
 		}
 		m.event.stream = value.stream
+		m.jobListenerDown = false
 		return *m, waitEvent(value.stream, m.context, m.eventGeneration), true
 	case eventNext:
 		if value.context != m.context || value.request != m.eventGeneration || m.event.cancel == nil {
@@ -174,6 +186,7 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		if total := m.event.lossBase + value.update.Dropped; total > m.event.streamDropped {
 			m.event.streamDropped = total
 			m.taintInconclusiveJobs()
+			m.jobGap = true
 		}
 		if !value.ok || value.update.Err != nil {
 			m.event.status = "listener disconnected; events during this gap cannot be replayed"
@@ -181,10 +194,12 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 				m.event.status = value.update.Err.Error() + "; events during this gap cannot be replayed"
 			}
 			m.taintInconclusiveJobs()
+			m.jobListenerDown = true
+			m.jobGap = true
 			m.stopEvents()
 			return *m, nil, true
 		}
-		m.observeJobEvent(value.update.Record)
+		refresh := m.observeJobEvent(value.update.Record)
 		oldSelected, oldPosition := m.event.selected, -1
 		if m.event.paused {
 			for i, idx := range m.eventIndices() {
@@ -218,7 +233,7 @@ func (m *Model) eventsResult(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 			m.event.selected = -1
 			m.alignEvent()
 		}
-		return *m, waitEvent(m.event.stream, m.context, m.eventGeneration), true
+		return *m, tea.Batch(refresh, waitEvent(m.event.stream, m.context, m.eventGeneration)), true
 	}
 	return *m, nil, false
 }

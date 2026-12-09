@@ -37,6 +37,7 @@ type JobsViewData struct {
 	Width, Height, Focus, Offset, DetailOffset, HelpOffset int
 	Help, Searching                                        bool
 	Context, Query, Search, Selected                       string
+	Notice                                                 string
 	Items                                                  []JobSummary
 	List, Detail                                           Source
 	Job                                                    JobDetail
@@ -184,7 +185,10 @@ func jobsHelpLines(width int) []string {
 		"PENDING means queued or reading cached returns locally, not Salt progress.",
 		"NOT LOADED means no outcome read has started for that row.",
 		"Enter inspects the selected job and prioritizes its complete cached returns.",
+		"Job-new events refresh this list automatically as bounded one-shot batches.",
+		"Missing notification rows mean outside the latest 50-job snapshot, not the raw cache.",
 		"r refreshes the list or rereads the selected detail in full.",
+		"Listener notices name Events r; Jobs r never restarts the event listener.",
 		"✓ OK needs every expected minion's positive return; any explicit failure is ✗ FAIL.",
 		"Live events can prove an outcome, but gaps make positive-only evidence UNKNOWN.",
 		"Salt cache-inspection runner jobs are hidden from this list.",
@@ -249,6 +253,10 @@ func RenderJobs(v JobsViewData) string {
 		hints, notice, alert = []hint{{"r", "retry"}, {"?", "help"}}, "Jobs: "+v.List.Err.Error(), true
 	} else if v.Focus == 1 && v.Detail.Err != nil {
 		hints, notice, alert = []hint{{"r", "retry"}, {"?", "help"}}, "Job detail stale/error", true
+	} else if v.Notice != "" {
+		// Automatic-update/reconciliation notices never replace the list
+		// invocation error; they explain retained-window or listener state.
+		hints, notice = []hint{{"r", "refresh"}, {"?", "help"}}, v.Notice
 	}
 	if h == 1 {
 		return actionBar(w, notice, alert, hints...)

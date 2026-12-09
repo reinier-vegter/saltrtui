@@ -283,3 +283,33 @@ func TestJobsListCapacityMirrorsRenderJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestJobsActionBarNoticePriority(t *testing.T) {
+	const marker = "NOTICE-MARKER; press r"
+	data := JobsViewData{Width: 120, Height: 10, Context: "master", Selected: "20260925124000000000",
+		Items: []JobSummary{{JID: "20260925124000000000", Function: "test.ping"}}, Notice: marker}
+	view := ansi.Strip(RenderJobs(data))
+	if !strings.Contains(view, marker) {
+		t.Fatalf("notice missing from action bar: %s", view)
+	}
+	data.List.Err = errors.New("denied")
+	if view := ansi.Strip(RenderJobs(data)); !strings.Contains(view, "Jobs: denied") || strings.Contains(view, marker) {
+		t.Fatalf("list error did not take priority over the notice: %s", view)
+	}
+	data.List.Err = nil
+	data.Focus = 1
+	data.Detail.Err = errors.New("expired")
+	if view := ansi.Strip(RenderJobs(data)); !strings.Contains(view, "stale/error") || strings.Contains(view, marker) {
+		t.Fatalf("detail error did not take priority over the notice: %s", view)
+	}
+	data.Detail.Err = nil
+	data.Searching = true
+	if view := ansi.Strip(RenderJobs(data)); !strings.Contains(view, "Filter jobs") || strings.Contains(view, marker) {
+		t.Fatalf("search mode did not take priority over the notice: %s", view)
+	}
+	data.Searching = false
+	data.Help = true
+	if view := ansi.Strip(RenderJobs(data)); strings.Contains(view, marker) {
+		t.Fatalf("help mode kept a body action-bar notice: %s", view)
+	}
+}

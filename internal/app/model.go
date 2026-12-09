@@ -86,6 +86,17 @@ type Model struct {
 	jobBadgesDirty                                      bool
 	jobBadgesGeneration                                 uint64
 	jobBadgesScheduled                                  uint64
+	jobOpened                                           bool
+	jobRefreshArmed                                     bool
+	jobRefreshHeld                                      bool
+	jobRefreshTimer                                     bool
+	jobRefreshGeneration                                int
+	jobListManual                                       bool
+	jobNotify                                           []jobNotifyEntry
+	jobNotifyIncomplete                                 bool
+	jobMissChecking                                     bool
+	jobGap                                              bool
+	jobListenerDown                                     bool
 	context                                             string
 	cacheContext                                        string
 	search                                              textinput.Model
@@ -248,8 +259,9 @@ func (m *Model) switchWorkspace(key string) (tea.Cmd, bool) {
 		return nil, true
 	case "j":
 		m.activeView = 1
+		m.jobOpened = true
 		if m.jobList.At.IsZero() && m.jobList.Err == nil {
-			return m.loadJobs(), true
+			return m.loadJobs(jobListOpen), true
 		}
 		return nil, true
 	case "a":
@@ -384,23 +396,46 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.context != m.context || msg.request != m.jobRequest {
 			return m, nil
 		}
-		m.jobList.Busy, m.jobList.Err = false, msg.err
-		if msg.err == nil {
-			firstSnapshot := m.jobList.At.IsZero()
-			items := append([]jobs.Summary(nil), msg.items...)
-			jobs.Sort(items)
-			if len(items) > maxRetainedJobs {
-				items = items[:maxRetainedJobs]
-			}
-			m.jobList.Value, m.jobList.At = items, msg.at
-			m.alignJobSelection()
-			m.prunePersistedJobBadges(msg.at)
-			m.reconcileJobReads(firstSnapshot)
-			cmd := tea.Batch(m.startJobReads(), m.saveJobBadgesCmd())
-			return m, cmd
+		if m.workCtx == nil || m.workCtx.Err() != nil {
+			return m, nil
 		}
-		return m, nil
+		m.jobList.Busy = false
+		manual := m.jobListManual
+		m.jobListManual = false
+		if msg.err != nil {
+			m.jobList.Err = msg.err
+			m.failJobRefresh()
+			return m, nil
+		}
+		m.jobList.Err = nil
+		firstSnapshot := m.jobList.At.IsZero()
+		items := append([]jobs.Summary(nil), msg.items...)
+		jobs.Sort(items)
+		if len(items) > maxRetainedJobs {
+			items = items[:maxRetainedJobs]
+		}
+		m.jobList.Value, m.jobList.At = items, msg.at
+		m.alignJobSelection()
+		m.prunePersistedJobBadges(msg.at)
+		m.reconcileJobReads(firstSnapshot)
+		m.reconcileJobNotifications(items)
+		m.jobMissChecking = false
+		m.jobRefreshArmed = true
+		if manual {
+			m.jobRefreshHeld = false
+			m.jobNotifyIncomplete = false
+		}
+		// Any accepted snapshot reconciles the Jobs gap notice; listener
+		// disconnection remains until the subscription is actually restored.
+		m.jobGap = false
+		cmd := tea.Batch(m.startJobReads(), m.saveJobBadgesCmd(), m.scheduleJobRefresh())
+		return m, cmd
+	case jobRefreshTick:
+		return m, m.handleJobRefreshTick(msg)
 	case jobLoaded:
+		if m.workCtx == nil || m.workCtx.Err() != nil {
+			return m, nil
+		}
 		cmd := m.jobReadFinished(msg)
 		return m, cmd
 	case keysLoaded:
